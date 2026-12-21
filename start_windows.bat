@@ -5,7 +5,7 @@ set "PYTHONUTF8=1"
 cd /d "%~dp0"
 
 echo ============================================================
-echo   TikTok 直播推流码生成器 - 中文精简安全版 (v3.2.7)
+echo   TikTok 直播工作台 - 多账号中文精简安全版 (v3.3.0)
 echo ============================================================
 echo.
 
@@ -38,7 +38,7 @@ if not exist ".venv\Scripts\python.exe" (
 set "VENV_PY=.venv\Scripts\python.exe"
 
 echo [2/3] 正在检查并安装依赖（首次运行可能需要 1~3 分钟）...
-"%VENV_PY%" -c "import PySide6, qfluentwidgets, curl_cffi, websockets, truststore, packaging, requests" >nul 2>&1
+"%VENV_PY%" -c "import PySide6, qfluentwidgets, curl_cffi, websockets, truststore, packaging, requests, socks, win32crypt" >nul 2>&1
 if errorlevel 1 (
     "%VENV_PY%" -m pip install --upgrade pip
     "%VENV_PY%" -m pip install -r requirements.txt
@@ -59,8 +59,8 @@ if not exist "bin\ffmpeg.exe" (
     )
 )
 
-echo [3/3] 正在启动程序...
-"%VENV_PY%" TiktokStreamKeyGenerator.py
+echo [3/3] 正在启动多账号直播工作台...
+"%VENV_PY%" Launcher.py
 set "EXIT_CODE=%errorlevel%"
 if not "%EXIT_CODE%"=="0" (
     echo.

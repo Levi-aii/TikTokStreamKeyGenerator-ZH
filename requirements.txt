@@ -9,3 +9,5 @@ python-dotenv>=1.0.1
 packaging>=26.0
 truststore
 tzdata
+PySocks>=1.7.1
+pywin32>=308; sys_platform == "win32"

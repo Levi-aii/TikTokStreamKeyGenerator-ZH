@@ -48,6 +48,12 @@ def nuitka_command(version, build_type, system=None):
             '--include-package=Libs', '--include-package=qfluentwidgets',
             '--include-package=websockets', '--include-package-data=qfluentwidgets',
             '--include-package-data=certifi', '--include-package-data=tzdata',
+            '--include-module=TiktokStreamKeyGenerator',
+            '--include-module=account_manager',
+            '--include-module=account_nodes',
+            '--include-module=core_update',
+            '--include-module=Updater',
+            '--include-module=socks',
             '--nofollow-import-to=DevTools,tests,pytest',
             '--include-data-files=assets/app-icon.ico=assets/app-icon.ico',
             '--include-data-files=assets/app-icon.png=assets/app-icon.png']
@@ -55,18 +61,26 @@ def nuitka_command(version, build_type, system=None):
         args += ['--clang', '--windows-icon-from-ico=assets/app-icon.ico',
                  '--company-name=Loukious', '--product-name=TikTok Stream Key Generator',
                  f'--file-version={version}', f'--product-version={version}',
-                 '--file-description=TikTok Stream Key Generator']
+                 '--file-description=TikTok Stream Key Generator',
+                 '--include-module=win32crypt', '--include-module=win32job',
+                 '--include-module=win32api', '--include-module=win32con',
+                 '--include-module=win32security', '--include-module=ntsecuritycon',
+                 f'--output-filename={APP}.exe']
         if build_type == 'Release':
             args += ['--windows-console-mode=disable']
     elif system == 'Darwin':
         args += ['--macos-create-app-bundle', '--macos-app-icon=assets/app-icon.png',
                  f'--macos-app-version={version}', '--macos-app-name=TikTok Stream Key Generator']
-    args.append('TiktokStreamKeyGenerator.py')
+    else:
+        args += [f'--output-filename={APP}.bin']
+    args.append('Launcher.py')
     return args
 
 
 def bundle_path():
-    return ROOT / 'build' / (APP + ('.app' if sys.platform == 'darwin' else '.dist'))
+    if sys.platform == 'darwin':
+        return ROOT / 'build' / 'Launcher.app'
+    return ROOT / 'build' / 'Launcher.dist'
 
 
 def executable_path():
@@ -74,6 +88,38 @@ def executable_path():
     if sys.platform == 'darwin':
         return bundle / 'Contents' / 'MacOS' / APP
     return bundle / (APP + ('.exe' if sys.platform == 'win32' else '.bin'))
+
+
+def add_sing_box(bundle):
+    if platform.system() != 'Windows':
+        return
+    import json
+    req = urllib.request.Request(
+        'https://api.github.com/repos/SagerNet/sing-box/releases/latest',
+        headers={'User-Agent': 'TikTokStreamKeyGenerator-build', 'Accept': 'application/vnd.github+json'},
+    )
+    with urllib.request.urlopen(req, timeout=30) as response:
+        release = json.loads(response.read().decode('utf-8'))
+    tag = release['tag_name']
+    if not re.fullmatch(r'v\d+\.\d+\.\d+', tag):
+        raise RuntimeError(f'Unexpected sing-box release tag: {tag}')
+    asset_name = f'sing-box-{tag[1:]}-windows-amd64.zip'
+    asset = next(a for a in release['assets'] if a['name'] == asset_name)
+    digest = asset.get('digest', '')
+    expected_sha256 = digest.split(':', 1)[1] if digest.startswith('sha256:') else None
+    core_dir = bundle / 'Core'
+    core_dir.mkdir(parents=True, exist_ok=True)
+    destination = core_dir / 'sing-box.exe'
+    with tempfile.TemporaryDirectory() as temp:
+        archive = Path(temp) / asset_name
+        download_file(asset['browser_download_url'], archive, expected_sha256=expected_sha256)
+        with zipfile.ZipFile(archive) as opened:
+            matches = [info for info in opened.infolist() if Path(info.filename).name == 'sing-box.exe']
+            if len(matches) != 1:
+                raise RuntimeError('sing-box.exe was absent from the downloaded archive')
+            with opened.open(matches[0]) as src, destination.open('wb') as dst:
+                shutil.copyfileobj(src, dst)
+    subprocess.run([str(destination), 'version'], check=True)
 
 
 def add_ffmpeg(bundle):
@@ -159,6 +205,7 @@ def main():
     if not executable_path().is_file():
         raise RuntimeError('Nuitka did not produce the expected executable')
     add_ffmpeg(bundle_path())
+    add_sing_box(bundle_path())
     report = ROOT / 'build' / 'smoke-test.log'
     env = dict(os.environ, QT_QPA_PLATFORM='offscreen', TIKTOK_SIGNER_MODE='api',
                TIKTOK_SMOKE_REPORT=str(report))
@@ -167,6 +214,7 @@ def main():
     env.pop('PYTHONFAULTHANDLER', None)
     try:
         subprocess.run([str(executable_path()), '--smoke-test'], check=True, timeout=60, env=env)
+        subprocess.run([str(executable_path()), '--manager-smoke'], check=True, timeout=60, env=env)
     finally:
         if report.is_file():
             print(report.read_text(encoding='utf-8', errors='replace'), flush=True)

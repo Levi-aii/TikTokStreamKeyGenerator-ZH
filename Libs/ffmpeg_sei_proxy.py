@@ -617,6 +617,9 @@ def ffmpeg_listen_cmd(ffmpeg, listen_url, timeout):
 
 
 def ffmpeg_push_cmd(ffmpeg, output_url, *, startup_metadata=None):
+    if os.environ.get("TK_PROFILE_DIR"):
+        from Libs.account_routing import route_ffmpeg
+        return route_ffmpeg(ffmpeg, output_url, startup_metadata=startup_metadata)
     metadata_options = ["-metadata", "signResult=" + startup_metadata] if startup_metadata is not None else []
     return [
         ffmpeg,
@@ -955,7 +958,8 @@ def _run_proxy_with_log(args, log):
         from Libs.client_profiles import device_records, mobile_record_defaults, ClientImplementation
         if not args.config_path:
             raise ValueError('--config-path is required for mobile')
-        config = json.loads(Path(args.config_path).read_text(encoding='utf-8'))
+        from Libs.local_security import reveal_config
+        config = reveal_config(json.loads(Path(args.config_path).read_text(encoding='utf-8-sig')))
         profile = mobile_record_defaults(device_records(config).get('mobile', {}))
         if str(profile.get('device_id')) != args.device_id or str(profile.get('aid')) != args.aid:
             raise ValueError('Proxy identity differs from the saved Android profile')

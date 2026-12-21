@@ -1,3 +1,4 @@
+import os
 import sys
 
 # Enable native crash traces before importing Qt or any other extension during
@@ -5,11 +6,23 @@ import sys
 _release_smoke_log = None
 if '--smoke-test' in sys.argv:
     import faulthandler
-    import os
     if os.environ.get('TIKTOK_SMOKE_REPORT'):
         _release_smoke_log = open(os.environ['TIKTOK_SMOKE_REPORT'], 'w', encoding='utf-8')
         faulthandler.enable(file=_release_smoke_log, all_threads=True)
         print('Starting packaged module imports', file=_release_smoke_log, flush=True)
+
+if os.environ.get('TK_PROFILE_DIR'):
+    from Libs.account_routing import install_transports
+    install_transports()
+
+from Libs.local_security import (
+    decode_cookies,
+    encode_cookies,
+    protect_config,
+    reveal_config,
+    shared_api_key,
+)
+from Libs.stability import durable_json
 
 import truststore
 import hashlib
@@ -17,8 +30,6 @@ import copy
 from collections import OrderedDict
 from datetime import datetime, timedelta
 import json
-import os
-import sys
 import time
 import webbrowser
 import socket
@@ -230,13 +241,13 @@ ROOM_HAS_FINISHED_CODES = {"30003", "30003001"}
 ROOM_IS_LIVING_CODE = "4003150"
 PERCEPTION_VIOLATION_SCENES = (7, 10, 16)
 ACCOUNT_INFO_TIMEOUT_MS = 60000
-LOCAL_PROXY_DEFAULT_PORT = 19350
+LOCAL_PROXY_DEFAULT_PORT = int(os.environ.get("TK_RTMP_BASE", "19350") or "19350")
 LOCAL_PROXY_APP_NAME = "live"
 LOCAL_PROXY_STREAM_KEY = "obs"
 LOCAL_PROXY_LISTEN_TIMEOUT_SECONDS = 120
 LOCAL_PROXY_LOG_NAME = "ffmpeg_proxy.log"
 # Dual layout: second signed listener for the portrait (vertical) canvas.
-LOCAL_PROXY_PORTRAIT_DEFAULT_PORT = 19351
+LOCAL_PROXY_PORTRAIT_DEFAULT_PORT = LOCAL_PROXY_DEFAULT_PORT + 1
 LOCAL_PROXY_PORTRAIT_APP_NAME = "live"
 LOCAL_PROXY_PORTRAIT_STREAM_KEY = "portrait"
 LOCAL_PROXY_PORTRAIT_LOG_NAME = "ffmpeg_proxy_portrait.log"
@@ -285,8 +296,8 @@ def _normalize_configured_path(path, default=DEFAULT_COOKIES_PATH):
 
 def _load_config_file():
     try:
-        with open(CONFIG_PATH, "r", encoding="utf-8") as file:
-            data = json.load(file)
+        with open(CONFIG_PATH, "r", encoding="utf-8-sig") as file:
+            data = reveal_config(json.load(file))
         return data if isinstance(data, dict) else {}
     except FileNotFoundError:
         return {}
@@ -301,7 +312,7 @@ def _configured_cookies_path(default=DEFAULT_COOKIES_PATH):
 
 def _configured_rapidapi_key():
     data = _load_config_file()
-    return str(data.get("rapidapi_key", "") or "").strip()
+    return shared_api_key() or str(data.get("rapidapi_key", "") or "").strip()
 
 
 class WebcastError(RuntimeError):
@@ -548,8 +559,8 @@ class Stream:
         self.live_webcast_url = ""
         self._webcast_dns_fallback_url = ""
         self.cookies_path = _normalize_configured_path(cookies_path or _configured_cookies_path())
-        with open(self.cookies_path, "r", encoding="utf-8") as file:
-            cookies_file = json.load(file)
+        with open(self.cookies_path, "r", encoding="utf-8-sig") as file:
+            cookies_file = decode_cookies(json.load(file))
 
         cookies = {}
         for cookie in cookies_file:
@@ -623,7 +634,7 @@ class Stream:
                 with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8',
                         dir=os.path.dirname(path), prefix='.cookies-', suffix='.tmp', delete=False) as file:
                     temporary = file.name
-                    json.dump(cookies, file, indent=2)
+                    json.dump(encode_cookies(cookies) if os.environ.get("TK_PROFILE_DIR") else cookies, file, indent=2)
                 os.replace(temporary, path)
             finally:
                 if temporary is not None and os.path.exists(temporary):
@@ -2908,7 +2919,7 @@ class LiveStudioBrowserLoginClient:
         if not any(cookie.get("name") in session_names for cookie in cookies):
             raise RuntimeError("Login succeeded but no session cookies were returned.")
         with open(path, "w", encoding="utf-8") as file:
-            json.dump(cookies, file, indent=2)
+            json.dump(encode_cookies(cookies) if os.environ.get("TK_PROFILE_DIR") else cookies, file, indent=2)
         return cookies
 
 
@@ -5929,7 +5940,7 @@ class StreamKeyGeneratorWindow(AccentWindow):
     def load_cookie_entries_from_file(self, path):
         with open(path, "r", encoding="utf-8-sig") as file:
             payload = json.load(file)
-        return self.normalize_cookie_payload(payload)
+        return self.normalize_cookie_payload(decode_cookies(payload))
 
     def get_cookies_path(self):
         return _normalize_configured_path(getattr(self, "cookie_file_path", "") or DEFAULT_COOKIES_PATH)
@@ -5999,10 +6010,20 @@ class StreamKeyGeneratorWindow(AccentWindow):
             return
 
         try:
-            self.load_cookie_entries_from_file(file_path)
+            imported_cookies = self.load_cookie_entries_from_file(file_path)
         except Exception as exc:
             self.show_error(f"无效的 Cookies JSON 文件：{exc}")
             return
+
+        if os.environ.get("TK_PROFILE_DIR"):
+            import uuid
+            managed = os.path.join(user_data_dir(), "session-" + uuid.uuid4().hex + ".json")
+            try:
+                durable_json(managed, encode_cookies(imported_cookies))
+            except OSError:
+                self.show_error("无法加密保存导入的会话，原登录未更改。")
+                return
+            file_path = managed
 
         self.set_cookies_path(file_path, save=True, refresh=True)
         self.refresh_account_info(show_errors=False)
@@ -6018,13 +6039,20 @@ class StreamKeyGeneratorWindow(AccentWindow):
         except StudioCookieError as exc:
             self.show_error(exc)
             return
-        dialog = StudioImportDialog(accounts, output_dir=_runtime_base_dir(), parent=self)
+        dialog = StudioImportDialog(
+            accounts,
+            output_dir=user_data_dir() if os.environ.get("TK_PROFILE_DIR") else _runtime_base_dir(),
+            parent=self,
+        )
         if dialog.exec() != QDialog.Accepted or not dialog.saved_path:
             return
         self.set_cookies_path(dialog.saved_path, save=True, refresh=True)
         self.refresh_account_info(show_errors=True)
 
     def get_rapidapi_key(self):
+        shared = shared_api_key()
+        if shared:
+            return shared
         if hasattr(self, "rapidapi_key_edit"):
             return self.rapidapi_key_edit.text().strip()
         return str(getattr(self, "rapidapi_key", "") or "").strip()
@@ -7054,10 +7082,7 @@ class StreamKeyGeneratorWindow(AccentWindow):
         # file, loses the RapidAPI key, and kills the live proxies.
         try:
             os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
-            tmp_path = CONFIG_PATH + ".tmp"
-            with open(tmp_path, "w", encoding="utf-8") as file:
-                json.dump(data, file, indent=2)
-            os.replace(tmp_path, CONFIG_PATH)
+            durable_json(CONFIG_PATH, protect_config(data) if os.environ.get("TK_PROFILE_DIR") else data)
         except OSError as exc:
             if show_message:
                 self.show_error(f"无法保存配置到 {CONFIG_PATH}：{exc}")
@@ -7068,13 +7093,13 @@ class StreamKeyGeneratorWindow(AccentWindow):
 
     def load_config(self):
         try:
-            with open(CONFIG_PATH, "r", encoding="utf-8") as file:
-                data = json.load(file)
+            with open(CONFIG_PATH, "r", encoding="utf-8-sig") as file:
+                data = reveal_config(json.load(file))
         except FileNotFoundError:
             self.device_id = ""
             self.install_id = ""
             self.cookie_file_path = _normalize_configured_path(DEFAULT_COOKIES_PATH)
-            self.rapidapi_key = ""
+            self.rapidapi_key = shared_api_key()
             self.dual_layout_supported = None
             self.update_dual_layout_status()
             if hasattr(self, "cookies_path_edit"):
@@ -7085,6 +7110,9 @@ class StreamKeyGeneratorWindow(AccentWindow):
                 self.rapidapi_key_edit.blockSignals(True)
                 self.rapidapi_key_edit.setText(self.rapidapi_key)
                 self.rapidapi_key_edit.blockSignals(False)
+                if shared_api_key():
+                    self.rapidapi_key_edit.setReadOnly(True)
+                    self.rapidapi_key_edit.setToolTip("统一 API 由工作台顶部的“签名 API”管理；多个账号共用套餐额度。")
             self.refresh_device_identifier_fields()
             return
 
@@ -7104,7 +7132,7 @@ class StreamKeyGeneratorWindow(AccentWindow):
         self.device_id = str(loaded_device_id).strip() if loaded_device_id is not None else ""
         self.install_id = str(loaded_install_id).strip() if loaded_install_id is not None else ""
         self.cookie_file_path = _normalize_configured_path(data.get("cookies_path", self.cookie_file_path or DEFAULT_COOKIES_PATH))
-        self.rapidapi_key = str(data.get("rapidapi_key", "") or "").strip()
+        self.rapidapi_key = shared_api_key() or str(data.get("rapidapi_key", "") or "").strip()
         if hasattr(self, "cookies_path_edit"):
             self.cookies_path_edit.blockSignals(True)
             self.cookies_path_edit.setText(self.cookie_file_path)
@@ -7113,6 +7141,9 @@ class StreamKeyGeneratorWindow(AccentWindow):
             self.rapidapi_key_edit.blockSignals(True)
             self.rapidapi_key_edit.setText(self.rapidapi_key)
             self.rapidapi_key_edit.blockSignals(False)
+            if shared_api_key():
+                self.rapidapi_key_edit.setReadOnly(True)
+                self.rapidapi_key_edit.setToolTip("统一 API 由工作台顶部的“签名 API”管理；多个账号共用套餐额度。")
         self.suppress_donation_reminder = data.get("suppress_donation_reminder", False)
         self.auto_update_enabled = data.get("auto_update_enabled", True) is not False
         try:
@@ -7221,6 +7252,8 @@ class StreamKeyGeneratorWindow(AccentWindow):
         return (now - last_ts) >= UPDATE_CHECK_INTERVAL_SECONDS
 
     def check_updates_if_due(self):
+        if os.environ.get("TK_SUPPRESS_WORKER_UPDATE") == "1":
+            return False
         if not ENABLE_STARTUP_UPDATE_CHECK or getattr(self, "_closing", False):
             return False
         if not self.is_update_check_due():
@@ -8216,7 +8249,14 @@ def main():
     app = QApplication(sys.argv)
     app.setWindowIcon(_application_icon())
     window = StreamKeyGeneratorWindow()
-    window.resize(1040, 640)
+    window.resize(1120, 720)
+    if os.environ.get('TK_ACCOUNT_NAME'):
+        window.setWindowTitle(os.environ['TK_ACCOUNT_NAME'] + ' · TikTok 直播推流码生成器（中文精简安全版）')
+        window.region_combo.setCurrentText('')
+        window.region_combo.setEnabled(False)
+        window.region_combo.setToolTip('每账号自动读取平台区域；由当前账号专属节点负责出口 IP')
+        window.cookie_file_path = _normalize_configured_path(window.cookie_file_path)
+        window.suppress_donation_reminder = True
     window.show()
     sys.exit(app.exec())
 

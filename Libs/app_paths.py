@@ -26,6 +26,8 @@ def is_macos_app_bundle() -> bool:
 
 
 def user_data_dir() -> str:
+    if os.environ.get("TK_PROFILE_DIR"):
+        return os.path.abspath(os.environ["TK_PROFILE_DIR"])
     if is_macos_app_bundle():
         base = os.path.join(
             os.path.expanduser("~"),
@@ -48,19 +50,26 @@ def config_path() -> str:
 
 
 def read_signer_config() -> dict:
+    from Libs.local_security import reveal_config, with_shared_key
+
     preferred = Path(config_path())
     app_root = Path(__file__).resolve().parents[1]
-    # Older and standalone signer callers may still use these locations.
     filename = preferred.name
-    for path in (preferred, app_root / filename, app_root.parent / filename, Path(filename)):
+    candidates = (preferred,) if os.environ.get("TK_PROFILE_DIR") else (
+        preferred,
+        app_root / filename,
+        app_root.parent / filename,
+        Path(filename),
+    )
+    for path in candidates:
         try:
-            with path.open(encoding="utf-8") as file:
+            with path.open(encoding="utf-8-sig") as file:
                 data = json.load(file)
         except (OSError, ValueError):
             continue
         if isinstance(data, dict):
-            return data
-    return {}
+            return with_shared_key(reveal_config(data))
+    return with_shared_key({})
 
 
 def logs_dir() -> str:
