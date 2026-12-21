@@ -1,6 +1,5 @@
 """Unified entrypoint: opens Multi-Account Workbench by default or dispatches worker modes."""
 import os
-import runpy
 import sys
 from pathlib import Path
 
@@ -31,7 +30,8 @@ def main():
         if '--account-worker' in sys.argv:
             if not os.environ.get('TK_PROFILE_DIR') or not os.environ.get('TK_ACCOUNT_PROXY'):
                 raise RuntimeError('请从多账号工作台打开账号窗口')
-        runpy.run_module('TiktokStreamKeyGenerator', run_name='__main__')
+        import TiktokStreamKeyGenerator
+        TiktokStreamKeyGenerator.main()
     else:
         from account_manager import run
         raise SystemExit(run())
