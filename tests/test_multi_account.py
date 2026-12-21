@@ -50,7 +50,7 @@ class MultiAccountTests(unittest.TestCase):
                 encoding='utf-8',
             )
             with patch.dict(os.environ, {'TK_PROFILE_DIR': str(profile), 'TK_SHARED_CONFIG': str(shared)}):
-                self.assertEqual(app_paths.user_data_dir(), str(profile.resolve()))
+                self.assertEqual(Path(app_paths.user_data_dir()).resolve(), profile.resolve())
                 cfg = app_paths.read_signer_config()
                 self.assertEqual(cfg['rapidapi_key'], 'shared-key-123')
                 self.assertEqual(cfg['devices']['pc']['device_id'], '1')
