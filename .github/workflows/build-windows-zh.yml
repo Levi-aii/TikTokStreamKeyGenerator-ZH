@@ -1,0 +1,114 @@
+name: Build Windows Chinese Edition
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 数字版本号（例如 3.2.7）
+        required: true
+        default: '3.2.7'
+        type: string
+      build_type:
+        description: 构建类型（Release 无控制台窗口，Debug 带控制台便于排错）
+        type: choice
+        options: [Release, Debug]
+        default: Release
+      publish_release:
+        description: 自动发布到 GitHub Releases（供 3 天自动更新检测与直接下载）
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+env:
+  PYTHONUTF8: '1'
+  PIP_DISABLE_PIP_VERSION_CHECK: '1'
+
+jobs:
+  test-and-build-windows:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      NUITKA_CACHE_DIR: ${{ github.workspace }}/.nuitka-cache
+      CLCACHE_DIR: ${{ github.workspace }}/.nuitka-cache/clcache
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+          architecture: 'x64'
+          cache: pip
+          cache-dependency-path: requirements*.txt
+
+      - name: Install build and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-build.txt -r requirements-test.txt
+
+      - name: Run offline test suite
+        env:
+          QT_QPA_PLATFORM: offscreen
+          TIKTOK_SIGNER_MODE: api
+        run: python scripts/run_tests.py
+
+      - name: Restore Nuitka compiler cache
+        id: compiler-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .nuitka-cache
+          key: nuitka-zh-win-x64-${{ inputs.build_type }}-${{ hashFiles('requirements*.txt') }}-${{ github.sha }}
+          restore-keys: |
+            nuitka-zh-win-x64-${{ inputs.build_type }}-${{ hashFiles('requirements*.txt') }}-
+
+      - name: Build Windows standalone bundle with FFmpeg and run smoke test
+        env:
+          APP_VERSION: ${{ inputs.version }}
+          BUILD_TYPE: ${{ inputs.build_type }}
+        run: python scripts/build_release.py --version "$APP_VERSION" --build-type "$BUILD_TYPE"
+
+      - name: Package unsigned Windows ZIP
+        env:
+          APP_VERSION: ${{ inputs.version }}
+          BUILD_TYPE: ${{ inputs.build_type }}
+        run: python scripts/build_release.py --package-only --version "$APP_VERSION" --build-type "$BUILD_TYPE" --signing unsigned
+
+      - name: Upload Windows Chinese Edition ZIP
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: TikTokStreamKeyGenerator-zh-win-x64-${{ inputs.build_type }}-${{ inputs.version }}
+          path: artifacts/*.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: inputs.publish_release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: v${{ inputs.version }}
+          name: TikTok 直播推流码生成器 中文精简安全版 v${{ inputs.version }}
+          body: |
+            ## TikTok 直播推流码生成器 · 中文精简安全版 v${{ inputs.version }}
+
+            **开箱即用（Windows x64 独立成品包）**：已内置 Python/Qt 运行环境与 `ffmpeg.exe`，解压后直接双击 `TiktokStreamKeyGenerator.exe` 即可运行。
+
+            ### 核心特性
+            - 全量简体中文界面
+            - 精简 60 秒安全提醒模式（仅保留「直播」与「安全」视图，每 60 秒自动检测活跃违规并触发任务栏闪烁 + 提示音 + 非阻塞弹窗）
+            - 定时结束直播（支持日期时间设置、底部实时倒计时与到点自动关播）
+            - 每 3 天自动检查更新（也支持在「账号 → 检查更新…」手动检查）
+          files: artifacts/*.zip
+          fail_on_unmatched_files: true
+
+      - name: Save compiler cache
+        if: always() && steps.compiler-cache.outcome == 'success' && steps.compiler-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .nuitka-cache
+          key: ${{ steps.compiler-cache.outputs.cache-primary-key }}
