@@ -3410,6 +3410,19 @@ class StreamKeyGeneratorWindow(AccentWindow):
         self.update_check_timer = QTimer(self)
         self.update_check_timer.setInterval(3600 * 1000)
         self.update_check_timer.timeout.connect(self.check_updates_if_due)
+        self.obs_enabled = False
+        self.obs_host = "127.0.0.1"
+        self.obs_port = 4455
+        self.obs_password = ""
+        self.obs_auto_start = True
+        self.obs_auto_stop = True
+        self._alert_seq = 0
+        self._last_alert_event = None
+        self.worker_telemetry_timer = QTimer(self)
+        self.worker_telemetry_timer.setInterval(1500)
+        self.worker_telemetry_timer.timeout.connect(self._worker_telemetry_tick)
+        if os.environ.get("TK_PROFILE_DIR"):
+            self.worker_telemetry_timer.start()
         self.ffmpeg_proxy_watch_timer = QTimer(self)
         self.ffmpeg_proxy_watch_timer.setInterval(3000)
         self.ffmpeg_proxy_watch_timer.timeout.connect(self.check_ffmpeg_proxy_health)
@@ -3958,6 +3971,20 @@ class StreamKeyGeneratorWindow(AccentWindow):
         self.go_live_button.setFixedHeight(36)
         keep_button_visible(self.go_live_button)
         primary_controls_row.addWidget(self.go_live_button)
+
+        self.preflight_button = QPushButton("开播预检")
+        self.preflight_button.setToolTip("开播前一键检查 Cookies、RapidAPI 额度、FFmpeg、账号节点与 OBS 状态")
+        self.preflight_button.clicked.connect(self.run_preflight_check)
+        self.preflight_button.setFixedHeight(36)
+        keep_button_visible(self.preflight_button)
+        primary_controls_row.addWidget(self.preflight_button)
+
+        self.obs_link_button = QPushButton("OBS 联动")
+        self.obs_link_button.setToolTip("配置 OBS WebSocket 自动写入推流码并同步开始/停止推流")
+        self.obs_link_button.clicked.connect(self.open_obs_settings_dialog)
+        self.obs_link_button.setFixedHeight(36)
+        keep_button_visible(self.obs_link_button)
+        primary_controls_row.addWidget(self.obs_link_button)
 
         live_controls_row = QHBoxLayout()
         live_controls_row.setSpacing(5)
@@ -5468,6 +5495,289 @@ class StreamKeyGeneratorWindow(AccentWindow):
         self.show_safety_alert_popup(summary)
         if summary:
             print(f"检测到新的直播活跃违规: {summary}")
+        account_name = self._account_display_name()
+        self._emit_smart_alert(
+            "violation",
+            f"【违规告警】{account_name}",
+            str(summary or "检测到新的直播活跃违规，请及时查看安全详情。"),
+            voice_text=f"{account_name}出现新的直播违规，请立即查看",
+        )
+        self._maybe_auto_stop_on_violation(summary)
+
+    def _account_display_name(self):
+        env_name = os.environ.get("TK_ACCOUNT_NAME", "").strip()
+        if env_name:
+            return env_name
+        user = self.account_username.text().strip() if hasattr(self, "account_username") else ""
+        return user or "当前直播账号"
+
+    def _load_smart_alert_settings(self):
+        from Libs.smart_alerts import load_smart_settings
+        smart_path = os.environ.get("TK_SMART_CONFIG", "").strip()
+        if not smart_path:
+            smart_path = os.path.join(user_data_dir(), "smart-settings.json")
+        return load_smart_settings(smart_path)
+
+    def _emit_smart_alert(self, kind, title, body, *, voice_text=""):
+        self._alert_seq += 1
+        self._last_alert_event = {
+            "seq": self._alert_seq,
+            "kind": str(kind),
+            "title": str(title),
+            "body": str(body),
+            "voice": str(voice_text or f"{title}。{body}"),
+            "ts": time.time(),
+        }
+        if os.environ.get("TK_PROFILE_DIR"):
+            self._publish_worker_telemetry()
+        else:
+            from Libs.smart_alerts import dispatch_alert
+            dispatch_alert(self._load_smart_alert_settings(), title, body, voice_text=voice_text)
+
+    def _maybe_auto_stop_on_violation(self, summary):
+        if not self.is_live or self._closing:
+            return
+        settings = self._load_smart_alert_settings()
+        threshold = int(settings.get("auto_stop_on_violation_threshold", 0) or 0)
+        severe_enabled = bool(settings.get("auto_stop_on_severe_violation", False))
+        active_count = max(len(self.active_violation_ids), int(getattr(self, "last_active_violation_count", 0) or 0))
+        from Libs.smart_alerts import is_severe_violation_text
+
+        should_stop = False
+        reason = ""
+        if threshold > 0 and active_count >= threshold:
+            should_stop = True
+            reason = f"活跃违规数量达到 {active_count} 条（阈值 {threshold} 条）"
+        elif severe_enabled and is_severe_violation_text(summary):
+            should_stop = True
+            reason = "检测到高危/严重违规关键词"
+
+        if should_stop:
+            account_name = self._account_display_name()
+            self._emit_smart_alert(
+                "violation_auto_stop",
+                f"【自动止损关播】{account_name}",
+                f"{reason}，已自动触发安全关播。\n违规详情：{summary}",
+                voice_text=f"{account_name}触发违规自动止损，正在自动关播",
+            )
+            single_shot(self, 150, lambda: self.end_stream(auto_triggered=True))
+
+    def _publish_worker_telemetry(self):
+        profile_dir = os.environ.get("TK_PROFILE_DIR", "").strip()
+        if not profile_dir:
+            return
+        from Libs.account_telemetry import write_worker_status
+        from Libs.rapidapi_quota import read_quota
+
+        countdown_text = ""
+        if hasattr(self, "scheduled_end_status_label") and self.scheduled_end_status_label.isVisible():
+            countdown_text = self.scheduled_end_status_label.text().strip()
+        quota = read_quota() or {}
+        remaining = quota.get("remaining")
+        limit = quota.get("limit")
+        payload = {
+            "account_name": self._account_display_name(),
+            "account_username": self.account_username.text().strip() if hasattr(self, "account_username") else "",
+            "is_live": bool(self.is_live),
+            "is_paused": bool(self.is_paused),
+            "room_id": str(getattr(self, "current_room_id", "") or ""),
+            "scheduled_end_enabled": bool(
+                hasattr(self, "scheduled_end_checkbox") and self.scheduled_end_checkbox.isChecked()
+            ),
+            "countdown_text": countdown_text,
+            "active_violation_count": int(getattr(self, "last_active_violation_count", 0) or 0),
+            "obs_enabled": bool(getattr(self, "obs_enabled", False)),
+            "alert_seq": int(getattr(self, "_alert_seq", 0)),
+            "alert_event": getattr(self, "_last_alert_event", None),
+            "rapidapi_remaining": remaining,
+            "rapidapi_limit": limit,
+        }
+        write_worker_status(profile_dir, payload)
+
+    def _worker_telemetry_tick(self):
+        if self._closing:
+            return
+        profile_dir = os.environ.get("TK_PROFILE_DIR", "").strip()
+        if not profile_dir:
+            return
+        self._publish_worker_telemetry()
+        from Libs.account_telemetry import consume_stop_live_command
+
+        if consume_stop_live_command(profile_dir) and self.is_live:
+            account_name = self._account_display_name()
+            self._emit_smart_alert(
+                "workbench_stop",
+                f"【群控关播】{account_name}",
+                "工作台已下发一键全部安全关播指令。",
+                voice_text=f"{account_name}收到群控指令，正在安全关播",
+            )
+            self.end_stream(auto_triggered=True)
+
+    def _obs_bridge(self):
+        from Libs.obs_bridge import ObsBridge
+        return ObsBridge(
+            host=getattr(self, "obs_host", "127.0.0.1"),
+            port=int(getattr(self, "obs_port", 4455) or 4455),
+            password=getattr(self, "obs_password", ""),
+        )
+
+    def _maybe_start_obs_stream(self):
+        if not getattr(self, "obs_enabled", False):
+            return
+        server_url = self.server_url_output.text().strip() if hasattr(self, "server_url_output") else ""
+        stream_key = self.stream_key_output.text().strip() if hasattr(self, "stream_key_output") else ""
+        if not server_url or not stream_key:
+            return
+        bridge = self._obs_bridge()
+        auto_start = bool(getattr(self, "obs_auto_start", True))
+
+        def work():
+            ok, msg = bridge.configure_and_start_stream(server_url, stream_key, auto_start=auto_start)
+            print(f"[OBS联动] {msg}" if ok else f"[OBS联动警告] {msg}")
+
+        threading.Thread(target=work, daemon=True, name="tk-obs-start").start()
+
+    def _maybe_stop_obs_stream(self):
+        if not getattr(self, "obs_enabled", False) or not getattr(self, "obs_auto_stop", True):
+            return
+        bridge = self._obs_bridge()
+
+        def work():
+            ok, msg = bridge.stop_stream()
+            print(f"[OBS联动] {msg}" if ok else f"[OBS联动警告] {msg}")
+
+        threading.Thread(target=work, daemon=True, name="tk-obs-stop").start()
+
+    def open_obs_settings_dialog(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("OBS WebSocket 自动联动设置")
+        dialog.resize(460, 310)
+        layout = QVBoxLayout(dialog)
+        hint = QLabel("在 OBS Studio → 工具 → WebSocket 服务器设置 中开启 WebSocket（默认端口 4455）。多开时可给不同 OBS 实例设置不同端口（如 4455、4456）。")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        enable_cb = QCheckBox("启用 OBS 自动联动")
+        enable_cb.setChecked(bool(self.obs_enabled))
+        layout.addWidget(enable_cb)
+
+        form = QFormLayout()
+        host_edit = QLineEdit(str(self.obs_host or "127.0.0.1"))
+        port_edit = QLineEdit(str(int(self.obs_port or 4455)))
+        pwd_edit = QLineEdit(str(self.obs_password or ""))
+        pwd_edit.setEchoMode(QLineEdit.Password)
+        pwd_edit.setPlaceholderText("若 OBS 未设置密码可留空")
+        form.addRow("OBS 主机：", host_edit)
+        form.addRow("OBS 端口：", port_edit)
+        form.addRow("WebSocket 密码：", pwd_edit)
+        layout.addLayout(form)
+
+        auto_start_cb = QCheckBox("开播后自动写入本地推流码并启动 OBS 推流")
+        auto_start_cb.setChecked(bool(self.obs_auto_start))
+        layout.addWidget(auto_start_cb)
+
+        auto_stop_cb = QCheckBox("关播 / 定时结束 / 自动止损时同步停止 OBS 推流")
+        auto_stop_cb.setChecked(bool(self.obs_auto_stop))
+        layout.addWidget(auto_stop_cb)
+
+        status_lbl = QLabel("")
+        status_lbl.setWordWrap(True)
+        layout.addWidget(status_lbl)
+
+        btn_row = QHBoxLayout()
+        test_btn = QPushButton("测试 OBS 连接")
+        cancel_btn = QPushButton("取消")
+        save_btn = PrimaryPushButton("保存")
+
+        def test_conn():
+            try:
+                p = int(port_edit.text().strip() or "4455")
+            except ValueError:
+                status_lbl.setText("端口必须是数字（1~65535）。")
+                return
+            from Libs.obs_bridge import ObsBridge
+            ok, msg = ObsBridge(host_edit.text().strip() or "127.0.0.1", p, pwd_edit.text()).test_connection()
+            status_lbl.setText(("✅ " if ok else "❌ ") + msg)
+
+        def save_and_close():
+            try:
+                p = int(port_edit.text().strip() or "4455")
+                if not 1 <= p <= 65535:
+                    raise ValueError
+            except ValueError:
+                self.show_error("OBS 端口无效，请输入 1~65535 之间的数字。")
+                return
+            self.obs_enabled = enable_cb.isChecked()
+            self.obs_host = host_edit.text().strip() or "127.0.0.1"
+            self.obs_port = p
+            self.obs_password = pwd_edit.text()
+            self.obs_auto_start = auto_start_cb.isChecked()
+            self.obs_auto_stop = auto_stop_cb.isChecked()
+            self.save_config(show_message=False)
+            dialog.accept()
+
+        test_btn.clicked.connect(test_conn)
+        cancel_btn.clicked.connect(dialog.reject)
+        save_btn.clicked.connect(save_and_close)
+        btn_row.addWidget(test_btn)
+        btn_row.addStretch()
+        btn_row.addWidget(cancel_btn)
+        btn_row.addWidget(save_btn)
+        layout.addLayout(btn_row)
+        dialog.exec()
+
+    def run_preflight_check(self):
+        lines = []
+        all_ok = True
+
+        has_cookies, cookie_msg = self.get_cookie_file_status()
+        lines.append(("✅ Cookies：" if has_cookies else "❌ Cookies：") + cookie_msg)
+        all_ok &= has_cookies
+
+        api_key = self.get_rapidapi_key()
+        if api_key or is_development():
+            from Libs.rapidapi_quota import read_quota
+            quota = read_quota() or {}
+            rem = quota.get("remaining")
+            lim = quota.get("limit")
+            if rem is not None and lim:
+                low = rem <= max(50, int(lim * 0.1))
+                lines.append(("⚠️ 签名 API 额度偏低：" if low else "✅ 签名 API：") + f"已配置（剩余 {rem} / {lim}）")
+            else:
+                lines.append("✅ 签名 API：已配置")
+        else:
+            lines.append("❌ 签名 API：未配置 RapidAPI 密钥（请在工作台顶部点击“签名 API”配置）")
+            all_ok = False
+
+        ffmpeg_bin = find_ffmpeg_executable()
+        if ffmpeg_bin:
+            lines.append(f"✅ FFmpeg：{os.path.basename(ffmpeg_bin)} 就绪")
+        else:
+            lines.append("❌ FFmpeg：未找到 bin/ffmpeg.exe")
+            all_ok = False
+
+        proxy_env = os.environ.get("TK_ACCOUNT_PROXY", "").strip()
+        if proxy_env:
+            parsed = urllib.parse.urlsplit(proxy_env)
+            try:
+                with socket.create_connection((parsed.hostname, parsed.port), timeout=1.5):
+                    lines.append(f"✅ 账号专属节点：本地隧道 127.0.0.1:{parsed.port} 正常")
+            except OSError:
+                lines.append("❌ 账号专属节点：本地节点隧道未响应，请关闭窗口后重开")
+                all_ok = False
+
+        if self.obs_enabled:
+            obs_ok, obs_msg = self._obs_bridge().test_connection()
+            lines.append(("✅ OBS 联动：" if obs_ok else "⚠️ OBS 联动：") + obs_msg)
+        else:
+            lines.append("ℹ️ OBS 联动：未启用（可点击“OBS 联动”按钮开启自动推流）")
+
+        title = "开播预检通过" if all_ok else "开播预检发现待处理项"
+        body = "\n".join(lines)
+        if all_ok:
+            self.show_info(body, title=title)
+        else:
+            self.show_error(body, title=title)
 
     def get_scheduled_end_datetime(self):
         if not hasattr(self, "scheduled_end_checkbox") or not self.scheduled_end_checkbox.isChecked():
@@ -6683,6 +6993,12 @@ class StreamKeyGeneratorWindow(AccentWindow):
         if hasattr(self, 'sync_scheduled_end_timer'):
             self.sync_scheduled_end_timer()
         self.update_stream_controls()
+        if not previous_live and self.is_live:
+            self._maybe_start_obs_stream()
+        elif previous_live and not self.is_live:
+            self._maybe_stop_obs_stream()
+        if hasattr(self, '_publish_worker_telemetry'):
+            self._publish_worker_telemetry()
 
     def clear_chat(self):
         self.chat_output.clear()
@@ -7063,6 +7379,12 @@ class StreamKeyGeneratorWindow(AccentWindow):
             "suppress_donation_reminder": self.suppress_donation_reminder,
             "auto_update_enabled": getattr(self, "auto_update_enabled", True),
             "last_update_check_ts": float(getattr(self, "last_update_check_ts", 0.0) or 0.0),
+            "obs_enabled": bool(getattr(self, "obs_enabled", False)),
+            "obs_host": str(getattr(self, "obs_host", "127.0.0.1") or "127.0.0.1"),
+            "obs_port": int(getattr(self, "obs_port", 4455) or 4455),
+            "obs_password": str(getattr(self, "obs_password", "") or ""),
+            "obs_auto_start": bool(getattr(self, "obs_auto_start", True)),
+            "obs_auto_stop": bool(getattr(self, "obs_auto_stop", True)),
             "dual_layout_supported": self.dual_layout_supported,
             "chat_notification_sound": self.chat_sound_checkbox.isChecked(),
             "ui": {
@@ -7150,6 +7472,15 @@ class StreamKeyGeneratorWindow(AccentWindow):
             self.last_update_check_ts = max(0.0, float(data.get("last_update_check_ts", 0.0) or 0.0))
         except (TypeError, ValueError):
             self.last_update_check_ts = 0.0
+        self.obs_enabled = data.get("obs_enabled") is True
+        self.obs_host = str(data.get("obs_host", "127.0.0.1") or "127.0.0.1").strip() or "127.0.0.1"
+        try:
+            self.obs_port = int(data.get("obs_port", 4455) or 4455)
+        except (TypeError, ValueError):
+            self.obs_port = 4455
+        self.obs_password = str(data.get("obs_password", "") or "")
+        self.obs_auto_start = data.get("obs_auto_start", True) is not False
+        self.obs_auto_stop = data.get("obs_auto_stop", True) is not False
         self.dual_layout_supported = selected.get('dual_layout_supported', data.get('dual_layout_supported') if self.device_type == 'pc' else None)
         self.update_dual_layout_status()
 
@@ -7901,6 +8232,11 @@ class StreamKeyGeneratorWindow(AccentWindow):
         self.audience_safety_timer.stop()
         if hasattr(self, "update_check_timer"):
             self.update_check_timer.stop()
+        if hasattr(self, "worker_telemetry_timer"):
+            self.worker_telemetry_timer.stop()
+        if os.environ.get("TK_PROFILE_DIR"):
+            from Libs.account_telemetry import clear_worker_status
+            clear_worker_status(os.environ["TK_PROFILE_DIR"])
         for attr in ("_safety_alert_dialog", "_scheduled_end_notice_dialog"):
             dialog = getattr(self, attr, None)
             if dialog is not None:

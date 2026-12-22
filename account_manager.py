@@ -1,4 +1,4 @@
-"""Multi-account workbench controller. Opening a worker never auto-starts a TikTok LIVE."""
+"""Multi-account workbench controller with live telemetry, group control, smart alerts, and in-app self-update."""
 import ipaddress
 import json
 import os
@@ -16,8 +16,10 @@ from PySide6.QtCore import QLockFile, QTimer
 from PySide6.QtGui import QFont, QFontDatabase, QIcon
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QDialog,
+    QFormLayout,
     QFrame,
     QHBoxLayout,
     QInputDialog,
@@ -26,6 +28,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QSpinBox,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -40,6 +43,13 @@ from account_nodes import (
     require_remote_node,
     seal,
     unseal,
+)
+from Libs.account_telemetry import clear_worker_status, read_worker_status, send_stop_live_command
+from Libs.smart_alerts import (
+    dispatch_alert,
+    load_smart_settings,
+    save_smart_settings,
+    send_webhook,
 )
 from Updater import VersionChecker
 
@@ -60,7 +70,7 @@ def _app_version():
         from _version import __version__
         return str(__version__)
     except Exception:
-        return '3.2.7'
+        return '3.4.0'
 
 
 def _app_icon():
@@ -216,16 +226,118 @@ class NodeEditor(QDialog):
         self.accept()
 
 
+class SmartAlertSettingsDialog(QDialog):
+    """Configure TTS voice alerts, mobile Webhook notifications, and auto-stop rules."""
+
+    WEBHOOK_TYPES = [
+        ('自动识别（飞书 / 钉钉 / 企微 / TG / Bark）', 'auto'),
+        ('飞书机器人 Webhook', 'feishu'),
+        ('钉钉机器人 Webhook', 'dingtalk'),
+        ('企业微信机器人 Webhook', 'wecom'),
+        ('Telegram Bot sendMessage URL', 'telegram'),
+        ('Bark（iOS 推送）', 'bark'),
+        ('通用 JSON Webhook', 'generic'),
+    ]
+
+    def __init__(self, parent, settings: dict):
+        super().__init__(parent)
+        self.setWindowTitle('智能风控与手机推送设置')
+        self.resize(560, 420)
+        self.result_settings = dict(settings)
+
+        layout = QVBoxLayout(self)
+        intro = QLabel('所有账号共享此风控策略：检测到 60 秒安全违规、严重违规止损或节点掉线时自动触发。')
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+
+        self.tts_cb = QCheckBox('启用语音播报（TTS 直接念出具体违规账号，多开无需盯屏）')
+        self.tts_cb.setChecked(bool(settings.get('tts_enabled', True)))
+        layout.addWidget(self.tts_cb)
+
+        self.severe_stop_cb = QCheckBox('检测到高危/严重违规关键词时，自动关播止损')
+        self.severe_stop_cb.setChecked(bool(settings.get('auto_stop_on_severe_violation', False)))
+        layout.addWidget(self.severe_stop_cb)
+
+        form = QFormLayout()
+        self.threshold_spin = QSpinBox()
+        self.threshold_spin.setRange(0, 10)
+        self.threshold_spin.setValue(int(settings.get('auto_stop_on_violation_threshold', 0) or 0))
+        self.threshold_spin.setSpecialValueText('0（不自动关播）')
+        form.addRow('活跃违规数量达到此值自动关播：', self.threshold_spin)
+
+        self.webhook_cb = QCheckBox('启用手机端 Webhook 远程推送')
+        self.webhook_cb.setChecked(bool(settings.get('webhook_enabled', False)))
+        layout.addWidget(self.webhook_cb)
+
+        self.type_combo = QComboBox()
+        for label, value in self.WEBHOOK_TYPES:
+            self.type_combo.addItem(label, value)
+        idx = self.type_combo.findData(settings.get('webhook_type', 'auto'))
+        self.type_combo.setCurrentIndex(max(0, idx))
+        form.addRow('推送渠道：', self.type_combo)
+
+        self.url_edit = QLineEdit(str(settings.get('webhook_url', '') or ''))
+        self.url_edit.setPlaceholderText('粘贴飞书 / 钉钉 / 企业微信 / Bark / Telegram Webhook 地址')
+        form.addRow('Webhook 地址：', self.url_edit)
+
+        self.tg_chat_edit = QLineEdit(str(settings.get('telegram_chat_id', '') or ''))
+        self.tg_chat_edit.setPlaceholderText('仅 Telegram 需要填写 Chat ID，其他渠道留空')
+        form.addRow('Telegram Chat ID：', self.tg_chat_edit)
+        layout.addLayout(form)
+
+        self.test_status = QLabel('')
+        self.test_status.setWordWrap(True)
+        layout.addWidget(self.test_status)
+
+        row = QHBoxLayout()
+        test_btn = QPushButton('发送测试推送')
+        cancel_btn = QPushButton('取消')
+        save_btn = QPushButton('保存策略')
+        save_btn.setObjectName('primary')
+        test_btn.clicked.connect(self._test_push)
+        cancel_btn.clicked.connect(self.reject)
+        save_btn.clicked.connect(self._save)
+        row.addWidget(test_btn)
+        row.addStretch()
+        row.addWidget(cancel_btn)
+        row.addWidget(save_btn)
+        layout.addLayout(row)
+
+    def _test_push(self):
+        ok, msg = send_webhook(
+            self.url_edit.text().strip(),
+            '【测试推送】TikTok 直播工作台',
+            '手机端远程告警通道连接正常，后续违规与异常将实时推送至此。',
+            webhook_type=self.type_combo.currentData(),
+            telegram_chat_id=self.tg_chat_edit.text().strip(),
+        )
+        self.test_status.setText(('✅ ' if ok else '❌ ') + msg)
+
+    def _save(self):
+        self.result_settings = {
+            'tts_enabled': self.tts_cb.isChecked(),
+            'webhook_enabled': self.webhook_cb.isChecked(),
+            'webhook_type': self.type_combo.currentData(),
+            'webhook_url': self.url_edit.text().strip(),
+            'telegram_chat_id': self.tg_chat_edit.text().strip(),
+            'auto_stop_on_violation_threshold': int(self.threshold_spin.value()),
+            'auto_stop_on_severe_violation': self.severe_stop_cb.isChecked(),
+        }
+        self.accept()
+
+
 class Manager(QDialog):
     def __init__(self, *, enable_auto_update=True):
         super().__init__()
-        self.setWindowTitle('TikTok 直播工作台 · 多账号中文安全版')
+        self.setWindowTitle(f'TikTok 直播工作台 · 多账号中文安全版 v{_app_version()}')
         self.setWindowIcon(_app_icon())
-        self.resize(1180, 800)
+        self.resize(1220, 820)
         self.root = base_dir()
         self.data = self.root / 'Data'
         self.data.mkdir(exist_ok=True)
         self.state_file = self.data / 'manager-state.json'
+        self.smart_settings_file = self.data / 'smart-settings.json'
+        self.smart_settings = load_smart_settings(self.smart_settings_file)
         self.interface_error = ''
         try:
             self.interfaces = physical_interfaces()
@@ -236,9 +348,12 @@ class Manager(QDialog):
         self.events = queue.Queue()
         self.running = {}
         self.pending = set()
+        self.telemetry = {}
+        self._handled_alert_seq = {}
         self.closed = False
         self.core_updating = False
         self.app_update_in_flight = False
+        self.self_update_in_flight = False
         self.last_update_check_ts = self._load_last_update_check_ts()
 
         if self.file.exists():
@@ -260,12 +375,14 @@ class Manager(QDialog):
             QFrame#sidebar { background:white; border-right:1px solid #e4e7f0; }
             QFrame#card { background:white; border:1px solid #e2e6f0; border-radius:16px; }
             QLabel { border:0; background:transparent; }
-            QPushButton { padding:9px 16px; border:1px solid #dfe3ef; border-radius:8px; background:white; color:#243653; }
+            QPushButton { padding:9px 15px; border:1px solid #dfe3ef; border-radius:8px; background:white; color:#243653; }
             QPushButton:hover { background:#efebff; border-color:#9a85dc; }
             QPushButton#primary { background:#7a60cc; color:white; border:0; font-weight:600; }
             QPushButton#primary:hover { background:#684eb8; }
             QPushButton#danger { color:#b42318; border-color:#f0c7c3; }
             QPushButton#danger:hover { background:#fef3f2; border-color:#d92d20; }
+            QPushButton#success { background:#0f766e; color:white; border:0; font-weight:600; }
+            QPushButton#success:hover { background:#115e59; }
             QScrollArea { border:0; background:transparent; }
         ''')
 
@@ -277,12 +394,13 @@ class Manager(QDialog):
         header.setObjectName('header')
         head = QHBoxLayout(header)
         head.setContentsMargins(26, 20, 26, 20)
-        brand = QLabel('TikTok 直播工作台\n独立账号 · 独立节点 · 60 秒安全提醒 · 定时结束 · 共享 API')
-        brand.setStyleSheet('font-size:19px;font-weight:600')
+        brand = QLabel('TikTok 直播工作台\n独立账号 · 独立节点 · 60 秒安全提醒 · 定时关播 · OBS 联动 · 共享 API')
+        brand.setStyleSheet('font-size:18px;font-weight:600')
         head.addWidget(brand)
         head.addStretch()
         for title, action in [
             ('签名 API', self.edit_shared_api),
+            ('风控与推送', self.edit_smart_settings),
             ('检查程序更新', lambda: self.check_app_updates(manual=True)),
             ('检测内核更新', self.maybe_update_core),
             ('＋ 添加账号', self.add),
@@ -296,9 +414,9 @@ class Manager(QDialog):
         body.setSpacing(0)
         sidebar = QFrame()
         sidebar.setObjectName('sidebar')
-        sidebar.setFixedWidth(225)
+        sidebar.setFixedWidth(235)
         side = QVBoxLayout(sidebar)
-        side.setContentsMargins(24, 30, 22, 24)
+        side.setContentsMargins(24, 28, 22, 24)
         label = QLabel('CONTROL CENTER')
         label.setStyleSheet('color:#8998af;font-size:11px')
         side.addWidget(label)
@@ -306,15 +424,17 @@ class Manager(QDialog):
         title.setStyleSheet('font-size:23px;font-weight:600')
         side.addWidget(title)
         self.overview = QLabel()
-        self.overview.setStyleSheet('color:#667b9e;font-size:14px')
+        self.overview.setStyleSheet('color:#364b6e;font-size:13px')
+        self.overview.setWordWrap(True)
         side.addWidget(self.overview)
         side.addStretch()
         detail = QLabel(
-            '● 每账号独立通道\n\n'
+            '● 智能多账号隔离通道\n\n'
             '登录、设备、节点与端口完全隔离。\n'
             '统一 API 共用套餐额度。\n'
-            '内置 60 秒安全提醒与定时关播。\n'
-            '每 3 天自动检测程序更新。\n\n'
+            '60 秒安全提醒 + 语音/手机推送。\n'
+            'OBS 联动 + 定时关播 + 自动止损。\n'
+            '每 3 天自动检测并一键热更新。\n\n'
             '节点异常不会改为直连。'
         )
         detail.setWordWrap(True)
@@ -324,14 +444,29 @@ class Manager(QDialog):
 
         workspace = QWidget()
         content = QVBoxLayout(workspace)
-        content.setContentsMargins(28, 26, 28, 16)
+        content.setContentsMargins(28, 24, 28, 16)
+        top_row = QHBoxLayout()
+        title_box = QVBoxLayout()
         caption = QLabel('账号工作区')
         caption.setStyleSheet('font-size:26px;font-weight:600')
-        content.addWidget(caption)
-        hint = QLabel('选择一个账号点击“主播控制台”进入独立直播窗口（含 60 秒安全提醒与定时结束直播）。')
+        title_box.addWidget(caption)
+        hint = QLabel('卡片实时显示直播状态、定时关播倒计时与违规数；支持一键启动全部与一键安全关播。')
         hint.setWordWrap(True)
         hint.setStyleSheet('color:#8090ae')
-        content.addWidget(hint)
+        title_box.addWidget(hint)
+        top_row.addLayout(title_box, 1)
+
+        self.launch_all_btn = QPushButton('一键启动全部')
+        self.launch_all_btn.setObjectName('success')
+        self.launch_all_btn.clicked.connect(self.launch_all_accounts)
+        top_row.addWidget(self.launch_all_btn)
+
+        self.stop_all_live_btn = QPushButton('一键全部安全关播')
+        self.stop_all_live_btn.setObjectName('danger')
+        self.stop_all_live_btn.clicked.connect(self.stop_all_live_streams)
+        top_row.addWidget(self.stop_all_live_btn)
+        content.addLayout(top_row)
+
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.card_host = QWidget()
@@ -388,17 +523,16 @@ class Manager(QDialog):
             self.check_app_updates(manual=False)
 
     def check_app_updates(self, manual=False):
-        if self.app_update_in_flight:
+        if self.app_update_in_flight or self.self_update_in_flight:
             if manual:
-                self.status.setText('正在检查程序更新，请稍候…')
+                self.status.setText('正在检查或执行程序更新，请稍候…')
             return
         self.app_update_in_flight = True
         if manual:
             self.status.setText('正在检查程序更新…')
 
         def work():
-            checker = VersionChecker(_app_version())
-            result = checker.check_update_result()
+            result = VersionChecker.check_update_result()
             self.events.put((None, True, ('app_update', manual, result)))
 
         threading.Thread(target=work, daemon=True).start()
@@ -408,17 +542,27 @@ class Manager(QDialog):
         if result.get('ok'):
             self._save_last_update_check_ts(time.time())
         if result.get('update_available'):
-            latest = result.get('latest_version', '')
+            latest = result.get('latest_version') or result.get('latest', '')
             url = result.get('url', '')
-            self.status.setText(f'发现新版本 v{latest}，请点击更新。')
-            reply = QMessageBox.question(
-                self,
-                '发现新版本',
-                f'检测到新版本 v{latest}（当前版本 v{_app_version()}）。\n是否前往发布页面下载最新版本？',
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.Yes,
+            download_url = result.get('download_url', '')
+            self.status.setText(f'发现新版本 v{latest}，支持一键自动更新。')
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Information)
+            box.setWindowTitle('发现新版本')
+            box.setText(
+                f'检测到新版本 v{latest}（当前版本 v{_app_version()}）。\n'
+                '自动更新会校验安装包并完整保留 Data 目录下的所有账号、节点与 API 配置。'
             )
-            if reply == QMessageBox.Yes and url:
+            auto_btn = None
+            if _is_frozen() and sys.platform == 'win32' and download_url:
+                auto_btn = box.addButton('立即自动更新', QMessageBox.AcceptRole)
+            web_btn = box.addButton('打开下载页', QMessageBox.ActionRole)
+            box.addButton('稍后', QMessageBox.RejectRole)
+            box.exec()
+            clicked = box.clickedButton()
+            if auto_btn is not None and clicked is auto_btn:
+                self._start_in_app_update(result)
+            elif clicked is web_btn and url:
                 webbrowser.open(url)
             return
         if manual:
@@ -428,6 +572,64 @@ class Manager(QDialog):
             else:
                 self.status.setText('检查程序更新失败，请检查网络连接。')
                 QMessageBox.warning(self, '检查更新', '暂时无法连接更新服务器，请稍后重试。')
+
+    def _start_in_app_update(self, release_info: dict):
+        if self.running or self.pending or self.core_updating:
+            QMessageBox.information(
+                self,
+                '请先关闭直播窗口',
+                '自动更新需要替换程序文件，请先正常关闭所有账号的直播窗口，再点击“检查程序更新”执行一键更新。',
+            )
+            return
+        download_url = str(release_info.get('download_url') or '').strip()
+        if not download_url:
+            webbrowser.open(release_info.get('url') or '')
+            return
+        latest = release_info.get('latest_version') or release_info.get('latest', '')
+        expected_size = int(release_info.get('asset_size') or 0)
+        expected_sha256 = str(release_info.get('sha256') or '')
+        self.self_update_in_flight = True
+        self.status.setText(f'正在下载新版本 v{latest}…')
+
+        def work():
+            try:
+                from Libs.self_updater import (
+                    download_and_verify_zip,
+                    launch_windows_self_update,
+                    stage_update_zip,
+                )
+
+                cache_dir = self.root / 'cache' / 'update'
+                zip_path = cache_dir / f'update-{latest}.zip'
+                stage_dir = cache_dir / 'staged'
+
+                def on_progress(done, total):
+                    if total > 0:
+                        pct = int(done * 100 / total)
+                        self.events.put((None, True, ('update_progress', f'正在下载新版本 v{latest}（{pct}%）…')))
+
+                download_and_verify_zip(
+                    download_url,
+                    zip_path,
+                    expected_size=expected_size,
+                    expected_sha256=expected_sha256,
+                    progress_cb=on_progress,
+                )
+                self.events.put((None, True, ('update_progress', f'正在校验并解压 v{latest}…')))
+                staged_root = stage_update_zip(zip_path, stage_dir)
+                launch_windows_self_update(self.root, staged_root, Path(sys.executable).name)
+                self.events.put((None, True, ('update_ready', latest)))
+            except Exception as exc:
+                self.events.put((None, True, ('update_failed', str(exc))))
+
+        threading.Thread(target=work, daemon=True, name='tk-self-update').start()
+
+    def edit_smart_settings(self):
+        dialog = SmartAlertSettingsDialog(self, self.smart_settings)
+        if dialog.exec() == QDialog.Accepted:
+            self.smart_settings = save_smart_settings(self.smart_settings_file, dialog.result_settings)
+            self.refresh()
+            self.status.setText('智能风控与手机推送策略已保存并立即生效。')
 
     def has_shared_api(self):
         path = self.data / 'shared-api.json'
@@ -440,6 +642,18 @@ class Manager(QDialog):
         except Exception:
             return False
 
+    def _latest_shared_quota(self):
+        best_rem = None
+        best_lim = None
+        for info in self.telemetry.values():
+            rem = info.get('rapidapi_remaining')
+            lim = info.get('rapidapi_limit')
+            if rem is not None and lim:
+                best_rem = rem
+                best_lim = lim
+                break
+        return best_rem, best_lim
+
     def rtmp_port_for(self, index):
         return 19350 + index * 100
 
@@ -449,8 +663,13 @@ class Manager(QDialog):
 
     def render_cards(self):
         shared_configured = self.has_shared_api()
+        rem, lim = self._latest_shared_quota()
         snapshot = (
             shared_configured,
+            rem,
+            lim,
+            self.smart_settings.get('tts_enabled'),
+            self.smart_settings.get('webhook_enabled'),
             tuple(
                 (
                     a['id'],
@@ -462,6 +681,12 @@ class Manager(QDialog):
                     a['id'] in self.pending,
                     a['id'] in self.running,
                     self.rtmp_port_for(i),
+                    bool((self.telemetry.get(a['id']) or {}).get('is_live', False)),
+                    bool((self.telemetry.get(a['id']) or {}).get('is_paused', False)),
+                    str((self.telemetry.get(a['id']) or {}).get('account_username', '')),
+                    str((self.telemetry.get(a['id']) or {}).get('countdown_text', '')),
+                    int((self.telemetry.get(a['id']) or {}).get('active_violation_count', 0) or 0),
+                    bool((self.telemetry.get(a['id']) or {}).get('obs_enabled', False)),
                 )
                 for i, a in enumerate(self.accounts)
             ),
@@ -475,32 +700,85 @@ class Manager(QDialog):
             if widget is not None:
                 widget.hide()
                 widget.deleteLater()
-        api_text = '已配置（全局共享）' if shared_configured else '未配置'
-        self.overview.setText(
-            f'账号总数\n{len(self.accounts)} 个\n\n'
-            f'窗口已打开\n{len(self.running)} 个\n\n'
-            f'正在准备\n{len(self.pending)} 个\n\n'
-            f'统一签名 API\n{api_text}'
+
+        live_count = sum(1 for aid in self.running if (self.telemetry.get(aid) or {}).get('is_live'))
+        total_violations = sum(
+            int((self.telemetry.get(aid) or {}).get('active_violation_count', 0) or 0)
+            for aid in self.running
         )
+        api_text = '已配置（全局共享）' if shared_configured else '未配置'
+        if rem is not None and lim:
+            low_tag = ' ⚠️ 偏低' if rem <= max(50, int(lim * 0.1)) else ''
+            api_text += f'\n剩余额度：{rem} / {lim}{low_tag}'
+        alert_status = (
+            f'语音：{"开" if self.smart_settings.get("tts_enabled") else "关"}  '
+            f'推送：{"开" if self.smart_settings.get("webhook_enabled") else "关"}'
+        )
+        self.overview.setText(
+            f'账号总数：{len(self.accounts)} 个\n'
+            f'窗口已打开：{len(self.running)} 个\n'
+            f'正在直播：{live_count} 个\n'
+            f'活跃违规：{total_violations} 条\n\n'
+            f'统一签名 API\n{api_text}\n\n'
+            f'智能风控\n{alert_status}'
+        )
+
         for i, a in enumerate(self.accounts):
+            aid = a['id']
+            info = self.telemetry.get(aid) or {}
+            is_live = aid in self.running and bool(info.get('is_live'))
+            is_paused = aid in self.running and bool(info.get('is_paused'))
+            active_v = int(info.get('active_violation_count', 0) or 0) if aid in self.running else 0
+            username = str(info.get('account_username', '') or '').strip()
+            countdown = str(info.get('countdown_text', '') or '').strip()
+            obs_on = bool(info.get('obs_enabled', False))
+
             card = QFrame()
             card.setObjectName('card')
             box = QVBoxLayout(card)
-            box.setContentsMargins(24, 20, 24, 20)
-            box.setSpacing(14)
-            title = QLabel(a['name'])
-            title.setStyleSheet('font-size:21px;font-weight:600')
-            box.addWidget(title)
-            state = (
-                '正在准备…'
-                if a['id'] in self.pending
-                else '窗口已打开 · 不代表正在直播'
-                if a['id'] in self.running
-                else '尚未打开'
-            )
-            status = QLabel(state + '  ·  60 秒安全提醒  ·  支持定时关播')
-            status.setStyleSheet('color:#8190ad')
+            box.setContentsMargins(24, 18, 24, 18)
+            box.setSpacing(12)
+
+            title_row = QHBoxLayout()
+            title_text = a['name'] + (f'  ({username})' if username else '')
+            title = QLabel(title_text)
+            title.setStyleSheet('font-size:20px;font-weight:600')
+            title_row.addWidget(title)
+            title_row.addStretch()
+
+            if is_live:
+                badge_text = '● 直播暂停中' if is_paused else '● 正在直播'
+                badge_style = 'background:#fef3c7;color:#92400e;padding:4px 10px;border-radius:10px;font-weight:600;' if is_paused else 'background:#dcfce7;color:#166534;padding:4px 10px;border-radius:10px;font-weight:600;'
+            elif aid in self.pending:
+                badge_text = '○ 正在准备…'
+                badge_style = 'background:#e0e7ff;color:#3730a3;padding:4px 10px;border-radius:10px;'
+            elif aid in self.running:
+                badge_text = '○ 窗口已打开 · 未开播'
+                badge_style = 'background:#f1f5f9;color:#475569;padding:4px 10px;border-radius:10px;'
+            else:
+                badge_text = '○ 尚未打开'
+                badge_style = 'background:#f1f5f9;color:#64748b;padding:4px 10px;border-radius:10px;'
+            badge = QLabel(badge_text)
+            badge.setStyleSheet(badge_style)
+            title_row.addWidget(badge)
+
+            if active_v > 0:
+                v_badge = QLabel(f'⚠ 活跃违规：{active_v} 条')
+                v_badge.setStyleSheet('background:#fee2e2;color:#b91c1c;padding:4px 10px;border-radius:10px;font-weight:600;')
+                title_row.addWidget(v_badge)
+            box.addLayout(title_row)
+
+            sub_parts = ['60 秒安全提醒']
+            if countdown:
+                sub_parts.append(countdown)
+            else:
+                sub_parts.append('支持定时关播')
+            if obs_on:
+                sub_parts.append('OBS 联动已启用')
+            status = QLabel('  ·  '.join(sub_parts))
+            status.setStyleSheet('color:#6b7d9d')
             box.addWidget(status)
+
             node = (
                 (a.get('node_name', '原有节点') + ' · ' + a.get('node_type', ''))
                 if a.get('node_cipher')
@@ -511,8 +789,9 @@ class Manager(QDialog):
                 f'线路  /  {node}\n'
                 f'物理出口：{a.get("interface", "未选择")}  ·  本地推流端口：{port}（竖屏 {port + 1}）  ·  区域自动检测'
             )
-            line.setStyleSheet('color:#27868e;background:#eff8f8;padding:12px;border-radius:7px;')
+            line.setStyleSheet('color:#27868e;background:#eff8f8;padding:11px;border-radius:7px;')
             box.addWidget(line)
+
             row = QHBoxLayout()
             for btn_title, action in [
                 ('主播控制台', self.launch),
@@ -535,6 +814,39 @@ class Manager(QDialog):
             box.addLayout(row)
             self.card_layout.addWidget(card)
         self.card_layout.addStretch()
+
+    def launch_all_accounts(self):
+        candidates = [
+            a for a in self.accounts
+            if a.get('node_cipher') and a['id'] not in self.running and a['id'] not in self.pending
+        ]
+        if not candidates:
+            self.status.setText('没有待启动的已配置节点账号。')
+            return
+        for a in candidates:
+            self.open_account(a)
+        self.status.setText(f'正在批量启动 {len(candidates)} 个账号的独立直播窗口…')
+
+    def stop_all_live_streams(self):
+        live_accounts = [
+            a for a in self.accounts
+            if a['id'] in self.running and (self.telemetry.get(a['id']) or {}).get('is_live')
+        ]
+        if not live_accounts:
+            QMessageBox.information(self, '一键安全关播', '当前没有正在直播的账号。')
+            return
+        reply = QMessageBox.question(
+            self,
+            '确认一键全部安全关播',
+            f'当前有 {len(live_accounts)} 个账号正在直播，确定立即全部安全关播并停止已联动的 OBS 推流吗？',
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+        for a in live_accounts:
+            send_stop_live_command(self.profile(a))
+        self.status.setText(f'已向 {len(live_accounts)} 个直播中账号下发安全关播指令。')
 
     def edit_shared_api(self):
         if self.running or self.pending or self.core_updating:
@@ -784,8 +1096,8 @@ class Manager(QDialog):
             self.open_account(a)
 
     def open_account(self, a):
-        if self.core_updating:
-            self.status.setText('内核更新中，请稍后打开账号。')
+        if self.core_updating or self.self_update_in_flight:
+            self.status.setText('更新进行中，请稍后打开账号。')
             return
         aid = a['id']
         if aid in self.running or aid in self.pending:
@@ -801,6 +1113,7 @@ class Manager(QDialog):
             node = self.node(a)
             profile = self.profile(a)
             profile.mkdir(parents=True, exist_ok=True)
+            clear_worker_status(profile)
             config = profile / 'config.json'
             if not config.exists():
                 atomic_json(
@@ -837,6 +1150,7 @@ class Manager(QDialog):
                 env = dict(os.environ)
                 env.update(
                     TK_SHARED_CONFIG=str(self.data / 'shared-api.json'),
+                    TK_SMART_CONFIG=str(self.smart_settings_file),
                     TK_PROFILE_DIR=str(profile),
                     TK_ACCOUNT_PROXY=runtime.http_url,
                     TK_ACCOUNT_NAME=a['name'],
@@ -884,6 +1198,33 @@ class Manager(QDialog):
         self.do_async(a, start)
         self.status.setText('正在准备 ' + a['name'] + ' 的独立节点与直播窗口…')
 
+    def _poll_worker_telemetry(self):
+        changed = False
+        by_id = {a['id']: a for a in self.accounts}
+        for aid in list(self.running):
+            account = by_id.get(aid)
+            if not account:
+                continue
+            status = read_worker_status(self.profile(account))
+            if status is None:
+                continue
+            prev = self.telemetry.get(aid)
+            if status != prev:
+                self.telemetry[aid] = status
+                changed = True
+            event = status.get('alert_event')
+            if isinstance(event, dict):
+                seq = int(event.get('seq', 0) or 0)
+                if seq > self._handled_alert_seq.get(aid, 0):
+                    self._handled_alert_seq[aid] = seq
+                    dispatch_alert(
+                        self.smart_settings,
+                        str(event.get('title') or f'【告警】{account["name"]}'),
+                        str(event.get('body') or ''),
+                        voice_text=str(event.get('voice') or ''),
+                    )
+        return changed
+
     def tick(self):
         changed = False
         while True:
@@ -896,15 +1237,29 @@ class Manager(QDialog):
             if not ok:
                 self.status.setText('未完成：' + result)
                 continue
-            if result[0] == 'launched':
+            kind = result[0]
+            if kind == 'launched':
                 self.running[aid] = (result[1], result[2], result[3])
+                self._handled_alert_seq[aid] = 0
                 self.status.setText('直播窗口已打开。请在其中登录账号；尚未自动开播。')
-            elif result[0] == 'app_update':
+            elif kind == 'app_update':
                 self._handle_app_update_result(result[1], result[2])
+            elif kind == 'update_progress':
+                self.status.setText(result[1])
+            elif kind == 'update_ready':
+                self.self_update_in_flight = False
+                self.status.setText(f'新版本 v{result[1]} 已就绪，正在重启完成更新…')
+                QTimer.singleShot(300, QApplication.instance().quit)
+            elif kind == 'update_failed':
+                self.self_update_in_flight = False
+                self.status.setText('自动更新失败：' + result[1])
+                QMessageBox.warning(self, '自动更新失败', result[1])
             else:
-                if result[0] == 'core':
+                if kind == 'core':
                     self.core_updating = False
                 self.status.setText(result[1])
+
+        by_id = {a['id']: a for a in self.accounts}
         for aid, (process, runtime, job) in list(self.running.items()):
             if process.poll() is not None:
                 cleanup_error = False
@@ -919,6 +1274,10 @@ class Manager(QDialog):
                     cleanup_error = True
                 if runtime.process is None or runtime.process.poll() is not None:
                     del self.running[aid]
+                    self.telemetry.pop(aid, None)
+                    self._handled_alert_seq.pop(aid, None)
+                    if aid in by_id:
+                        clear_worker_status(self.profile(by_id[aid]))
                     changed = True
                 self.status.setText(
                     '账号窗口已关闭，其节点和子进程已停止。'
@@ -926,16 +1285,28 @@ class Manager(QDialog):
                     else '账号窗口已关闭，清理时遇到错误。若节点仍在运行，中控将继续尝试清理。'
                 )
             elif runtime.process is not None and runtime.process.poll() is not None:
-                self.status.setText('账号节点已停止：该账号连接会失败，不会自动直连。请先结束直播并关闭对应窗口后重试。')
+                acct_name = by_id[aid]['name'] if aid in by_id else '账号'
+                self.status.setText(f'{acct_name} 节点已停止：该账号连接会失败，不会自动直连。请先结束直播并关闭对应窗口后重试。')
+                if not getattr(runtime, '_drop_alerted', False):
+                    runtime._drop_alerted = True
+                    dispatch_alert(
+                        self.smart_settings,
+                        f'【节点掉线】{acct_name}',
+                        '专属节点进程已停止，程序已阻止直连，请检查线路后重启窗口。',
+                        voice_text=f'{acct_name}代理节点已掉线，请立即检查',
+                    )
+
+        if self._poll_worker_telemetry():
+            changed = True
         if changed:
             self.refresh()
 
     def closeEvent(self, event):
-        if self.running or self.pending or self.core_updating:
+        if self.running or self.pending or self.core_updating or self.self_update_in_flight:
             QMessageBox.information(
                 self,
                 '账号仍在使用',
-                '请先正常关闭所有账号的直播窗口，并等待正在执行的节点操作完成，再退出工作台。',
+                '请先正常关闭所有账号的直播窗口，并等待正在执行的操作完成，再退出工作台。',
             )
             event.ignore()
             return

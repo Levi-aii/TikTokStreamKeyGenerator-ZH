@@ -94,6 +94,10 @@ def install_transports():
     connect = ws.connect
     if not getattr(connect, '_account_routed', False):
         def routed_connect(url, **kwargs):
+            parsed = urlsplit(str(url or ''))
+            if parsed.scheme == 'ws' and parsed.hostname in ('127.0.0.1', 'localhost', '::1'):
+                kwargs['proxy'] = None
+                return connect(url, **kwargs)
             if kwargs.get('sock') is not None:
                 raise RuntimeError('不接受绕过账号节点的聊天连接')
             kwargs['proxy'] = proxy
