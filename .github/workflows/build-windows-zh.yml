@@ -82,6 +82,7 @@ jobs:
       - name: Build Windows Desktop Installer (通道直播 Inno Setup)
         env:
           APP_VERSION: ${{ inputs.version }}
+          MSYS_NO_PATHCONV: '1'
         run: |
           ISCC_BIN="/c/Program Files (x86)/Inno Setup 6/ISCC.exe"
           if [ ! -f "$ISCC_BIN" ]; then

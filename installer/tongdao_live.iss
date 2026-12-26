@@ -1,4 +1,4 @@
-; Inno Setup installer script for 通道直播 (Windows Desktop Application)
+﻿; Inno Setup installer script for 通道直播 (Windows Desktop Application)
 #ifndef AppVersion
   #define AppVersion "3.5.0"
 #endif
