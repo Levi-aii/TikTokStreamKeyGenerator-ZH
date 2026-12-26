@@ -160,6 +160,27 @@ class SmartFeaturesTests(unittest.TestCase):
             )
             self.assertEqual(picked['browser_download_url'], 'https://example.com/win.zip')
 
+    def test_desktop_shortcut_script_and_installer_branding(self):
+        from Libs import desktop_integration
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root / 'TiktokStreamKeyGenerator.exe'
+            exe.write_bytes(b'exe')
+            ico = root / 'app-icon.ico'
+            ico.write_bytes(b'ico')
+            ps = desktop_integration.build_shortcut_powershell(
+                exe, shortcut_name='通道直播', icon_path=ico, include_start_menu=True
+            )
+            self.assertIn("通道直播.lnk", ps)
+            self.assertIn("GetFolderPath('Desktop')", ps)
+            self.assertIn("GetFolderPath('Programs')", ps)
+            self.assertIn("app-icon.ico,0", ps)
+
+        iss_text = Path('installer/tongdao_live.iss').read_text(encoding='utf-8')
+        self.assertIn('AppName=通道直播', iss_text)
+        self.assertIn('{autodesktop}\\通道直播', iss_text)
+        self.assertIn('app-icon.ico', iss_text)
+
 
 if __name__ == '__main__':
     unittest.main()

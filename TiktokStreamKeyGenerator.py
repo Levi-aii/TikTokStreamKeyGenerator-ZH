@@ -8581,13 +8581,16 @@ def main():
         return
 
     # Normal GUI mode
+    from Libs.desktop_integration import set_windows_app_id
+    set_windows_app_id('TongdaoLive.Desktop.Worker')
     install_font_diagnostics(os.path.join(_runtime_logs_dir(), 'qt-font-warnings.log'))
     app = QApplication(sys.argv)
+    app.setApplicationName('通道直播')
     app.setWindowIcon(_application_icon())
     window = StreamKeyGeneratorWindow()
     window.resize(1120, 720)
     if os.environ.get('TK_ACCOUNT_NAME'):
-        window.setWindowTitle(os.environ['TK_ACCOUNT_NAME'] + ' · TikTok 直播推流码生成器（中文精简安全版）')
+        window.setWindowTitle(os.environ['TK_ACCOUNT_NAME'] + ' · 通道直播')
         window.region_combo.setCurrentText('')
         window.region_combo.setEnabled(False)
         window.region_combo.setToolTip('每账号自动读取平台区域；由当前账号专属节点负责出口 IP')

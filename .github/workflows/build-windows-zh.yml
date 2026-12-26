@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 数字版本号（例如 3.4.0）
+        description: 数字版本号（例如 3.5.0）
         required: true
-        default: '3.4.0'
+        default: '3.5.0'
         type: string
       build_type:
         description: 构建类型（Release 无控制台窗口，Debug 带控制台便于排错）
@@ -79,11 +79,24 @@ jobs:
           BUILD_TYPE: ${{ inputs.build_type }}
         run: python scripts/build_release.py --package-only --version "$APP_VERSION" --build-type "$BUILD_TYPE" --signing unsigned
 
-      - name: Upload Windows Chinese Edition ZIP
+      - name: Build Windows Desktop Installer (通道直播 Inno Setup)
+        env:
+          APP_VERSION: ${{ inputs.version }}
+        run: |
+          ISCC_BIN="/c/Program Files (x86)/Inno Setup 6/ISCC.exe"
+          if [ ! -f "$ISCC_BIN" ]; then
+            choco install innosetup -y --no-progress
+          fi
+          "$ISCC_BIN" "/DAppVersion=$APP_VERSION" installer/tongdao_live.iss
+          ls -la artifacts/
+
+      - name: Upload Windows Chinese Edition ZIP and Installer
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: TikTokStreamKeyGenerator-zh-win-x64-${{ inputs.build_type }}-${{ inputs.version }}
-          path: artifacts/*.zip
+          name: TongdaoLive-win-x64-${{ inputs.build_type }}-${{ inputs.version }}
+          path: |
+            artifacts/*.zip
+            artifacts/*.exe
           if-no-files-found: error
           retention-days: 30
 
@@ -92,20 +105,24 @@ jobs:
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: v${{ inputs.version }}
-          name: TikTok 直播工作台 多账号中文精简安全版 v${{ inputs.version }}
+          name: 通道直播 桌面版 v${{ inputs.version }}
           body: |
-            ## TikTok 直播工作台 · 多账号中文精简安全版 v${{ inputs.version }}
+            ## 通道直播 · Windows 桌面级多账号智能安全版 v${{ inputs.version }}
 
-            **开箱即用（Windows x64 独立成品包）**：已内置 Python/Qt 运行环境、`bin/ffmpeg.exe` 与 `Core/sing-box.exe`，解压后直接双击 `TiktokStreamKeyGenerator.exe` 即可打开多账号直播工作台。
+            ### 推荐下载：一键桌面安装程序（自动创建「通道直播」桌面快捷方式）
+            - **`TongdaoLive-Setup-${{ inputs.version }}.exe`**：标准 Windows 桌面安装程序，双击安装后自动在桌面和开始菜单创建带有专属图标的 **「通道直播」** 快捷方式，并支持系统「应用和功能」正常管理与卸载（已内置完整运行环境、`ffmpeg.exe` 与 `sing-box.exe`）。
+            - **`TiktokStreamKeyGenerator-Release-win-x86_64-${{ inputs.version }}-unsigned.zip`**：免安装便携包（同时供客户端每 3 天自动热更新校验下载）。
 
-            ### 核心特性（v3.4.0 智能升级版）
-            - **多账号直播工作台 + 全维度隔离**：独立数据目录（Cookies/配置/设备指纹 DPAPI 加密）、独立 `sing-box` 代理节点与物理网卡出口、独立本地 RTMP 推流端口（`19350 / 19450 / ...`）及防设备 ID 串号检测
-            - **统一签名 API 共享 + 额度实时监控**：工作台顶部配置一次 RapidAPI Key，所有账号共用额度并在侧边栏实时显示剩余额度与低额度预警
-            - **智能安全风控联动（60 秒检测）**：检测到违规时触发任务栏闪烁 + 提示音 + 非阻塞置顶弹窗 + **语音播报（TTS 念出具体违规账号）** + **手机端 Webhook 远程推送（飞书/钉钉/企微/Telegram/Bark）**，并支持严重/多次违规自动关播止损
-            - **工作台实时总览与一键群控**：卡片实时回传直播状态、定时关播倒计时、活跃违规数与 OBS 联动状态；支持「一键启动全部」与「一键全部安全关播」
-            - **开播前一键预检 & OBS WebSocket 自动联动**：一键检测 Cookies/API/FFmpeg/节点/OBS 状态；开播自动写入本地推流码并启动 OBS 推流，定时关播或止损时同步停推
-            - **每 3 天自动检测 + 一键应用内热更新**：自动下载校验新包并完整保留 `Data/` 下所有账号、节点与 API 配置，自动覆盖重启
-          files: artifacts/*.zip
+            ### 核心特性
+            - **桌面级体验「通道直播」**：专属透明圆角高辨识度图标 + Windows 任务栏专属 AppUserModelID + 桌面/开始菜单快捷方式一键创建
+            - **多账号全维度隔离**：独立数据目录（DPAPI 加密）、独立 `sing-box` 代理节点与物理网卡出口、独立本地 RTMP 推流端口（`19350 / 19450 / ...`）及防设备 ID 串号
+            - **统一签名 API 共享 + 额度实时监控**：一次配置，所有账号共用额度并支持低额度预警
+            - **智能安全风控联动（60 秒检测）**：任务栏闪烁 + 提示音 + 非阻塞弹窗 + **TTS 中文语音播报** + **手机端 Webhook 远程推送（飞书/钉钉/企微/Telegram/Bark）** + 严重/多次违规自动关播止损
+            - **开播前一键预检 & OBS 自动联动 & 定时关播**：自动写入推流码并同步启停 OBS 推流，到点自动关播
+            - **每 3 天自动检测 + 一键应用内热更新**：自动下载校验新包、完整保留 `Data/` 配置并重启
+          files: |
+            artifacts/*.exe
+            artifacts/*.zip
           fail_on_unmatched_files: true
 
       - name: Save compiler cache

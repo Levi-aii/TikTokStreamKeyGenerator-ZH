@@ -12,8 +12,8 @@ import uuid
 import webbrowser
 from pathlib import Path
 
-from PySide6.QtCore import QLockFile, QTimer
-from PySide6.QtGui import QFont, QFontDatabase, QIcon
+from PySide6.QtCore import QLockFile, QTimer, Qt
+from PySide6.QtGui import QFont, QFontDatabase, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -45,6 +45,7 @@ from account_nodes import (
     unseal,
 )
 from Libs.account_telemetry import clear_worker_status, read_worker_status, send_stop_live_command
+from Libs.desktop_integration import create_desktop_shortcut, set_windows_app_id
 from Libs.smart_alerts import (
     dispatch_alert,
     load_smart_settings,
@@ -329,9 +330,9 @@ class SmartAlertSettingsDialog(QDialog):
 class Manager(QDialog):
     def __init__(self, *, enable_auto_update=True):
         super().__init__()
-        self.setWindowTitle(f'TikTok 直播工作台 · 多账号中文安全版 v{_app_version()}')
+        self.setWindowTitle(f'通道直播 · 多账号独立通道工作台 v{_app_version()}')
         self.setWindowIcon(_app_icon())
-        self.resize(1220, 820)
+        self.resize(1240, 820)
         self.root = base_dir()
         self.data = self.root / 'Data'
         self.data.mkdir(exist_ok=True)
@@ -375,7 +376,7 @@ class Manager(QDialog):
             QFrame#sidebar { background:white; border-right:1px solid #e4e7f0; }
             QFrame#card { background:white; border:1px solid #e2e6f0; border-radius:16px; }
             QLabel { border:0; background:transparent; }
-            QPushButton { padding:9px 15px; border:1px solid #dfe3ef; border-radius:8px; background:white; color:#243653; }
+            QPushButton { padding:9px 14px; border:1px solid #dfe3ef; border-radius:8px; background:white; color:#243653; }
             QPushButton:hover { background:#efebff; border-color:#9a85dc; }
             QPushButton#primary { background:#7a60cc; color:white; border:0; font-weight:600; }
             QPushButton#primary:hover { background:#684eb8; }
@@ -393,16 +394,27 @@ class Manager(QDialog):
         header = QFrame()
         header.setObjectName('header')
         head = QHBoxLayout(header)
-        head.setContentsMargins(26, 20, 26, 20)
-        brand = QLabel('TikTok 直播工作台\n独立账号 · 独立节点 · 60 秒安全提醒 · 定时关播 · OBS 联动 · 共享 API')
-        brand.setStyleSheet('font-size:18px;font-weight:600')
+        head.setContentsMargins(24, 18, 24, 18)
+        head.setSpacing(12)
+
+        logo_png = self.root / 'assets' / 'app-icon.png'
+        if logo_png.is_file():
+            logo_lbl = QLabel()
+            pix = QPixmap(str(logo_png)).scaled(44, 44, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            logo_lbl.setPixmap(pix)
+            logo_lbl.setFixedSize(44, 44)
+            head.addWidget(logo_lbl)
+
+        brand = QLabel('通道直播\n独立账号 · 独立节点 · 60 秒安全提醒 · 定时关播 · OBS 联动 · 共享 API')
+        brand.setStyleSheet('font-size:17px;font-weight:600')
         head.addWidget(brand)
         head.addStretch()
         for title, action in [
             ('签名 API', self.edit_shared_api),
             ('风控与推送', self.edit_smart_settings),
-            ('检查程序更新', lambda: self.check_app_updates(manual=True)),
-            ('检测内核更新', self.maybe_update_core),
+            ('桌面快捷方式', self.create_shortcut),
+            ('检查更新', lambda: self.check_app_updates(manual=True)),
+            ('检测内核', self.maybe_update_core),
             ('＋ 添加账号', self.add),
         ]:
             button = QPushButton(title)
@@ -630,6 +642,14 @@ class Manager(QDialog):
             self.smart_settings = save_smart_settings(self.smart_settings_file, dialog.result_settings)
             self.refresh()
             self.status.setText('智能风控与手机推送策略已保存并立即生效。')
+
+    def create_shortcut(self):
+        ok, msg = create_desktop_shortcut(self.root, shortcut_name='通道直播', include_start_menu=True)
+        self.status.setText(msg)
+        if ok:
+            QMessageBox.information(self, '创建桌面快捷方式', msg)
+        else:
+            QMessageBox.warning(self, '创建桌面快捷方式', msg)
 
     def has_shared_api(self):
         path = self.data / 'shared-api.json'
@@ -1316,7 +1336,10 @@ class Manager(QDialog):
 
 
 def run():
+    set_windows_app_id()
     app = QApplication(sys.argv)
+    app.setApplicationName('通道直播')
+    app.setWindowIcon(_app_icon())
     from Libs.gui_collection import install_gui_collector
 
     collector = install_gui_collector(app)
@@ -1324,7 +1347,7 @@ def run():
     lock = QLockFile(str(base_dir() / 'manager.lock'))
     lock.setStaleLockTime(0)
     if not lock.tryLock(0):
-        QMessageBox.information(None, '工作台已打开', '请切换到已经打开的 TikTok 直播工作台窗口。')
+        QMessageBox.information(None, '通道直播已打开', '请切换到已经打开的「通道直播」窗口。')
         return 0
     window = Manager()
     window.show()
