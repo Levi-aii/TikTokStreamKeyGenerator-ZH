@@ -95,6 +95,31 @@ class MultiAccountTests(unittest.TestCase):
             self.assertIn('signResult=abc123', cmd)
             self.assertTrue(cmd[-1].startswith('rtmp://127.0.0.1:'))
 
+    def test_hysteria2_insecure_variants_and_singbox_diagnostics(self):
+        for query in ('insecure=1', 'allowInsecure=true', 'allow_insecure=1', 'skip-cert-verify=true'):
+            parsed = account_nodes.parse_node(f'hysteria2://secret@example.com:443?sni=example.com&{query}')
+            self.assertEqual(parsed['type'], 'hysteria2')
+            self.assertTrue(parsed['tls'].get('insecure'))
+
+        cert_hint = account_nodes.diagnose_singbox_log(
+            'ERROR outbound/hysteria2: x509: certificate signed by unknown authority',
+            node={'type': 'hysteria2'},
+        )
+        self.assertIn('insecure=1', cert_hint)
+
+        udp_hint = account_nodes.diagnose_singbox_log(
+            'WARN outbound/hysteria2: timeout: no recent network activity',
+            node={'type': 'hysteria2'},
+        )
+        self.assertIn('UDP', udp_hint)
+
+        redacted = account_nodes.diagnose_singbox_log(
+            'ERROR dial secret-host.example:443 failed with mypass123',
+            secrets_to_redact=('secret-host.example', 'mypass123'),
+        )
+        self.assertNotIn('secret-host.example', redacted)
+        self.assertNotIn('mypass123', redacted)
+
 
 if __name__ == '__main__':
     unittest.main()

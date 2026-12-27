@@ -1088,27 +1088,50 @@ class Manager(QDialog):
             if not core.is_file():
                 raise RuntimeError('未找到 Core/sing-box.exe，请确保已完整解压压缩包。')
             runtime = NodeRuntime(core, self.profile(a), self.node(a), self.interface_for(a))
+            endpoints = (
+                ('https://api.ipify.org?format=json', True),
+                ('https://api64.ipify.org?format=json', True),
+                ('https://ifconfig.me/ip', False),
+                ('https://icanhazip.com', False),
+            )
             try:
                 runtime.start()
                 from curl_cffi import CurlOpt, requests as curl_requests
 
                 s = curl_requests.Session(trust_env=False, curl_options={CurlOpt.NOPROXY: b''})
+                last_err = None
                 try:
-                    r = s.get(
-                        'https://api.ipify.org?format=json',
-                        proxies={'http': runtime.http_url, 'https': runtime.http_url},
-                        timeout=15,
-                    )
-                    r.raise_for_status()
-                    ip = str(ipaddress.ip_address(r.json()['ip']))
+                    for url, is_json in endpoints:
+                        try:
+                            r = s.get(
+                                url,
+                                proxies={'http': runtime.http_url, 'https': runtime.http_url},
+                                timeout=12,
+                            )
+                            r.raise_for_status()
+                            raw_ip = r.json()['ip'] if is_json else r.text.strip()
+                            ip = str(ipaddress.ip_address(raw_ip))
+                            return (
+                                'test',
+                                a['name'] + ' 节点出口 IP：' + ip + '（仅证明此检测请求；不等于 TikTok 实播验证）',
+                            )
+                        except Exception as exc:
+                            last_err = exc
+                            continue
                 finally:
                     s.close()
-                return ('test', a['name'] + ' 节点出口 IP：' + ip + '（仅证明此检测请求；不等于 TikTok 实播验证）')
+                diag = runtime.diagnose_log()
+                base_msg = describe_failure(last_err) if last_err is not None else '节点出口检测失败。'
+                if diag:
+                    raise RuntimeError(f'{base_msg} 节点日志诊断：{diag}')
+                if last_err is not None:
+                    raise last_err
+                raise RuntimeError('节点出口检测失败。')
             finally:
                 runtime.stop()
 
         self.do_async(a, test)
-        self.status.setText('正在通过所选节点检测出口，检测服务为 api.ipify.org…')
+        self.status.setText('正在通过所选节点检测出口 IP（自动多源检测）…')
 
     def launch(self):
         a = self.selected()
@@ -1396,6 +1419,8 @@ def describe_failure(error):
         return str(error)
     if type(error).__module__.startswith('curl_cffi'):
         code = getattr(error, 'code', None)
+        if code == 35:
+            return '节点 TLS 握手中断（代码 35），常见原因：自建节点缺少 insecure=1、Hysteria2 UDP 被拦截或节点不可用，未改用直连。'
         if code == 60:
             return '节点出口 HTTPS 证书校验失败，请检查证书环境。'
         if code == 28:

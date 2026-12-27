@@ -117,7 +117,13 @@ def parse_node(link):
             raise ValueError('节点地址或端口无效')
         if tls:
             t = {'enabled': True, 'server_name': first('sni') or first('peer') or out['server']}
-            if first('insecure') in ('1', 'true') or first('allowInsecure') in ('1', 'true'):
+            insecure_vals = (
+                first('insecure'),
+                first('allowInsecure'),
+                first('allow_insecure'),
+                first('skip-cert-verify'),
+            )
+            if any(str(v).strip().lower() in ('1', 'true', 'yes') for v in insecure_vals):
                 t['insecure'] = True
             if first('alpn'):
                 t['alpn'] = first('alpn').split(',')
@@ -211,12 +217,17 @@ def require_remote_node(node):
         raise ValueError('为隔离电脑代理软件，不接受本机回环地址或 TUN 假 IP')
 
 
-def config_for(node, port, user, password, interface=''):
+def config_for(node, port, user, password, interface='', log_path=None):
+    log_cfg = (
+        {'level': 'warn', 'output': str(log_path), 'timestamp': False}
+        if log_path
+        else {'disabled': True}
+    )
     if interface:
         node = copy.deepcopy(node)
         node['bind_interface'] = interface
         return {
-            'log': {'disabled': True},
+            'log': log_cfg,
             'dns': {
                 'servers': [
                     {
@@ -241,7 +252,7 @@ def config_for(node, port, user, password, interface=''):
             'route': {'final': 'account-node', 'default_domain_resolver': 'bootstrap'},
         }
     return {
-        'log': {'disabled': True},
+        'log': log_cfg,
         'dns': {'servers': [{'type': 'local', 'tag': 'bootstrap'}]},
         'inbounds': [
             {
@@ -257,6 +268,35 @@ def config_for(node, port, user, password, interface=''):
     }
 
 
+def diagnose_singbox_log(log_text: str, *, node: dict | None = None, secrets_to_redact=()) -> str:
+    """Translate raw sing-box warn/error output into a concise Chinese hint with secrets redacted."""
+    text = str(log_text or '').strip()
+    if not text:
+        return ''
+    lower = text.lower()
+    if any(k in lower for k in ('x509:', 'bad certificate', 'unknown authority', 'certificate is valid for', 'tls: handshake')):
+        return '远端节点 TLS 证书校验失败（若为自建 Hysteria2/VLESS 节点，请在分享链接中加上 insecure=1 或核对 SNI）'
+    if any(k in lower for k in ('authentication', 'wrong password', 'invalid user', 'auth failed', 'status 407', 'status 403')):
+        return '节点密码或认证信息错误，请核对分享链接'
+    if any(k in lower for k in ('no recent network activity', 'i/o timeout', 'deadline exceeded', 'handshake timeout')):
+        node_type = (node or {}).get('type', '')
+        if node_type in ('hysteria2', 'tuic'):
+            return 'Hysteria2/TUIC 节点 UDP 握手超时（当前宽带或防火墙可能拦截了 UDP，建议改用 VLESS/Trojan/SOCKS5 等 TCP 节点）'
+        return '连接远端节点超时，请检查节点是否在线或物理网卡网络'
+    if 'connection refused' in lower:
+        return '远端节点端口拒绝连接，请检查服务器端口或服务端是否已启动'
+    if any(k in lower for k in ('no such host', 'lookup ', 'dns')):
+        return '节点域名 DNS 解析失败，请检查物理网卡网络或改用 IP 地址节点'
+    if 'bind_interface' in lower or 'no such network interface' in lower:
+        return '绑定物理网卡失败，请在「节点管理」中重新选择当前联网网卡'
+    redacted = text
+    for secret in secrets_to_redact:
+        if secret:
+            redacted = redacted.replace(str(secret), '[redacted]')
+    lines = [line.strip() for line in redacted.splitlines() if line.strip()]
+    return lines[-1][:180] if lines else ''
+
+
 class NodeRuntime:
     def __init__(self, core, profile, node, interface=''):
         self.core = Path(core)
@@ -265,6 +305,7 @@ class NodeRuntime:
         self.interface = interface
         self.process = None
         self.config_path = self.profile / 'node-running.json'
+        self.log_path = self.profile / 'logs' / 'sing-box.log'
         self.username = 'tk-' + secrets.token_hex(8)
         self.password = secrets.token_hex(24)
         with socket.socket() as s:
@@ -275,13 +316,34 @@ class NodeRuntime:
     def http_url(self):
         return f'http://{self.username}:{self.password}@127.0.0.1:{self.port}'
 
+    def diagnose_log(self) -> str:
+        try:
+            if not self.log_path.is_file():
+                return ''
+            raw = self.log_path.read_text(encoding='utf-8', errors='replace')[-4000:]
+        except OSError:
+            return ''
+        secrets_list = [
+            self.node.get('server', ''),
+            self.node.get('password', ''),
+            self.node.get('uuid', ''),
+            (self.node.get('obfs') or {}).get('password', ''),
+            self.password,
+        ]
+        return diagnose_singbox_log(raw, node=self.node, secrets_to_redact=secrets_list)
+
     def start(self):
         self.profile.mkdir(parents=True, exist_ok=True)
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            self.log_path.write_text('', encoding='utf-8')
+        except OSError:
+            pass
         from Libs.local_security import private_json
 
         private_json(
             self.config_path,
-            config_for(self.node, self.port, self.username, self.password, self.interface),
+            config_for(self.node, self.port, self.username, self.password, self.interface, log_path=self.log_path),
         )
         flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
         result = subprocess.run(
@@ -302,8 +364,9 @@ class NodeRuntime:
         )
         for _ in range(60):
             if self.process.poll() is not None:
+                hint = self.diagnose_log()
                 self.stop()
-                raise RuntimeError('账号节点进程启动失败')
+                raise RuntimeError('账号节点进程启动失败' + (f'：{hint}' if hint else ''))
             try:
                 with socket.create_connection(('127.0.0.1', self.port), timeout=0.2):
                     return
