@@ -77,7 +77,7 @@ def user_data_dir() -> str:
         except OSError:
             pass
     if is_frozen_build():
-        return os.path.dirname(current_executable_path())
+        return os.path.dirname(os.path.abspath(sys.executable))
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
