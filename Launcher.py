@@ -9,6 +9,8 @@ def _is_frozen():
 
 
 def main():
+    from Libs.desktop_integration import ensure_ascii_ca_bundle
+    ensure_ascii_ca_bundle()
     worker_flags = ('--account-worker', '--sei-proxy', '--protocol-callback', '--smoke-test')
     is_worker = any(x in sys.argv for x in worker_flags)
     if not is_worker and '--check-saved-node' not in sys.argv and '--manager-smoke' not in sys.argv:

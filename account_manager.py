@@ -1424,6 +1424,8 @@ def describe_failure(error):
         code = getattr(error, 'code', None)
         if code == 35:
             return '节点 TLS 握手中断（代码 35），常见原因：自建节点缺少 insecure=1、Hysteria2 UDP 被拦截或节点不可用，未改用直连。'
+        if code == 77:
+            return 'SSL 根证书文件读取失败（代码 77），请确保证书路径无特殊字符或升级至最新版。'
         if code == 60:
             return '节点出口 HTTPS 证书校验失败，请检查证书环境。'
         if code == 28:

@@ -182,6 +182,24 @@ class SmartFeaturesTests(unittest.TestCase):
         self.assertIn('{autodesktop}\\通道直播', iss_text)
         self.assertIn('app-icon.ico', iss_text)
 
+    def test_ensure_ascii_ca_bundle_handles_chinese_path(self):
+        import os
+        from Libs import desktop_integration
+        with tempfile.TemporaryDirectory() as tmp:
+            cn_dir = Path(tmp) / '通道直播'
+            cn_dir.mkdir()
+            cn_ca = cn_dir / 'cacert.pem'
+            cn_ca.write_bytes(b'-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n')
+            ascii_fallback = Path(tmp) / 'ascii_ca'
+            with patch.dict(os.environ, {}, clear=False):
+                resolved = desktop_integration.ensure_ascii_ca_bundle(
+                    str(cn_ca), fallback_dir=ascii_fallback
+                )
+                self.assertTrue(resolved.isascii())
+                self.assertTrue(Path(resolved).is_file())
+                self.assertEqual(os.environ.get('CURL_CA_BUNDLE'), resolved)
+                self.assertEqual(os.environ.get('SSL_CERT_FILE'), resolved)
+
 
 if __name__ == '__main__':
     unittest.main()

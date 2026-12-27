@@ -20,6 +20,70 @@ def set_windows_app_id(app_id: str = APP_USER_MODEL_ID) -> bool:
         return False
 
 
+def _windows_short_path(path_str: str) -> str:
+    if sys.platform != 'win32':
+        return ''
+    try:
+        import ctypes
+        buf = ctypes.create_unicode_buffer(1024)
+        length = ctypes.windll.kernel32.GetShortPathNameW(str(path_str), buf, len(buf))
+        if 0 < length < len(buf):
+            return buf.value
+    except Exception:
+        pass
+    return ''
+
+
+def ensure_ascii_ca_bundle(source_ca: str | None = None, *, fallback_dir: Path | None = None) -> str:
+    """Ensure SSL_CERT_FILE/CURL_CA_BUNDLE point to a pure-ASCII path so libcurl never fails with code 77 on Chinese paths."""
+    if source_ca is None:
+        try:
+            import certifi
+            source_ca = certifi.where()
+        except Exception:
+            return ''
+    src = str(source_ca or '').strip()
+    if not src or not os.path.isfile(src):
+        return ''
+    if src.isascii():
+        return src
+
+    short = _windows_short_path(src)
+    if short and short.isascii() and os.path.isfile(short):
+        resolved = short
+    else:
+        candidates = []
+        if fallback_dir is not None:
+            candidates.append(Path(fallback_dir) / 'cacert.pem')
+        if sys.platform == 'win32':
+            public_dir = os.environ.get('PUBLIC', 'C:\\Users\\Public')
+            prog_data = os.environ.get('ProgramData', 'C:\\ProgramData')
+            candidates.append(Path(public_dir) / 'TongdaoLive' / 'cacert.pem')
+            candidates.append(Path(prog_data) / 'TongdaoLive' / 'cacert.pem')
+        else:
+            candidates.append(Path('/tmp/tongdao-live-cacert.pem'))
+
+        resolved = ''
+        src_bytes = Path(src).read_bytes()
+        for target in candidates:
+            if not str(target).isascii():
+                continue
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if not target.is_file() or target.read_bytes() != src_bytes:
+                    target.write_bytes(src_bytes)
+                resolved = str(target)
+                break
+            except OSError:
+                continue
+        if not resolved:
+            return src
+
+    for env_key in ('SSL_CERT_FILE', 'CURL_CA_BUNDLE', 'REQUESTS_CA_BUNDLE'):
+        os.environ[env_key] = resolved
+    return resolved
+
+
 def _ps_quote(text: str) -> str:
     return "'" + str(text).replace("'", "''") + "'"
 

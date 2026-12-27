@@ -1,4 +1,4 @@
-﻿; Inno Setup installer script for 通道直播 (Windows Desktop Application)
+; Inno Setup installer script for 通道直播 (Windows Desktop Application)
 #ifndef AppVersion
   #define AppVersion "3.5.0"
 #endif
@@ -15,7 +15,7 @@ AppName=通道直播
 AppVersion={#AppVersion}
 AppVerName=通道直播 v{#AppVersion}
 AppPublisher=通道直播工作台
-DefaultDirName={localappdata}\Programs\通道直播
+DefaultDirName={localappdata}\Programs\TongdaoLive
 DefaultGroupName=通道直播
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
