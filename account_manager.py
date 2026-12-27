@@ -335,6 +335,14 @@ class Manager(QDialog):
         self.resize(1240, 820)
         self.root = base_dir()
         self.data = self.root / 'Data'
+        if not (self.data / 'accounts.json').exists():
+            legacy_data = self.root.parent / '通道直播' / 'Data'
+            if legacy_data.is_dir() and (legacy_data / 'accounts.json').exists():
+                import shutil
+                try:
+                    shutil.copytree(legacy_data, self.data, dirs_exist_ok=True)
+                except OSError:
+                    pass
         self.data.mkdir(exist_ok=True)
         self.state_file = self.data / 'manager-state.json'
         self.smart_settings_file = self.data / 'smart-settings.json'
@@ -611,7 +619,8 @@ class Manager(QDialog):
                     stage_update_zip,
                 )
 
-                cache_dir = self.root / 'cache' / 'update'
+                import tempfile
+                cache_dir = Path(tempfile.gettempdir()) / 'TongdaoLiveUpdate'
                 zip_path = cache_dir / f'update-{latest}.zip'
                 stage_dir = cache_dir / 'staged'
 
