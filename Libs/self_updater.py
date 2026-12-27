@@ -1,5 +1,4 @@
-"""In-app one-click self-updater that verifies SHA-256 and preserves user Data/."""
-import base64
+"""In-app one-click self-updater that verifies SHA-256, mirrors new code cleanly, and preserves user Data/."""
 import hashlib
 import os
 import shutil
@@ -76,51 +75,90 @@ def build_windows_update_powershell(
     exe_name: str,
     pid: int,
 ) -> str:
-    """Build a Unicode-safe PowerShell updater script that waits for exit, copies files preserving Data/, and relaunches."""
+    """Build a UTF-8 BOM PowerShell updater that mirrors new code, preserves Data/, logs progress, and relaunches."""
     dst = str(Path(install_dir).resolve())
     src = str(Path(staged_root).resolve())
     exe_path = str((Path(install_dir).resolve() / exe_name))
+    log_path = str((Path(install_dir).resolve() / 'logs' / 'self-update.log'))
     return (
-        "$ErrorActionPreference = 'SilentlyContinue'\n"
+        "$ErrorActionPreference = 'Continue'\n"
         f"$targetPid = {int(pid)}\n"
         f"$src = {_ps_quote(src)}\n"
         f"$dst = {_ps_quote(dst)}\n"
         f"$exe = {_ps_quote(exe_path)}\n"
-        "$deadline = (Get-Date).AddSeconds(12)\n"
+        f"$logFile = {_ps_quote(log_path)}\n"
+        "New-Item -ItemType Directory -Force -Path (Split-Path -Parent $logFile) | Out-Null\n"
+        "function Write-Log($msg) {\n"
+        "    $ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')\n"
+        "    Add-Content -LiteralPath $logFile -Value \"[$ts] $msg\" -Encoding UTF8 -ErrorAction SilentlyContinue\n"
+        "}\n"
+        "Write-Log \"Start update: pid=$targetPid src=$src dst=$dst\"\n"
+        "$deadline = (Get-Date).AddSeconds(15)\n"
         "while ((Get-Date) -lt $deadline) {\n"
         "    if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }\n"
         "    Start-Sleep -Milliseconds 300\n"
         "}\n"
         "if (Get-Process -Id $targetPid -ErrorAction SilentlyContinue) {\n"
+        "    Write-Log 'Process still alive after wait; forcing stop'\n"
         "    Stop-Process -Id $targetPid -Force -ErrorAction SilentlyContinue\n"
-        "    Start-Sleep -Milliseconds 500\n"
+        "    Start-Sleep -Milliseconds 600\n"
         "}\n"
+        "# Also stop any stray processes running from the same install dir so DLLs are never locked\n"
+        "$dstPrefix = $dst.TrimEnd('\\') + '\\'\n"
+        "Get-Process -ErrorAction SilentlyContinue | Where-Object {\n"
+        "    $_.Id -ne $PID -and $_.Path -and $_.Path.StartsWith($dstPrefix, [System.StringComparison]::OrdinalIgnoreCase)\n"
+        "} | ForEach-Object {\n"
+        "    Write-Log \"Stopping locked process $($_.Name) (PID $($_.Id))\"\n"
+        "    Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue\n"
+        "}\n"
+        "Start-Sleep -Milliseconds 500\n"
         "$robocopy = Join-Path $env:WINDIR 'System32\\robocopy.exe'\n"
         "$xdData = Join-Path $dst 'Data'\n"
         "$xdLogs = Join-Path $dst 'logs'\n"
         "$xdCache = Join-Path $dst 'cache'\n"
-        "& $robocopy $src $dst /E /IS /IT /R:5 /W:1 /XD $xdData $xdLogs $xdCache /XF config.json cookies.json manager.lock | Out-Null\n"
-        "Start-Sleep -Milliseconds 400\n"
+        "& $robocopy $src $dst /MIR /R:8 /W:1 /NP /NFL /NDL /XD $xdData $xdLogs $xdCache /XF config.json cookies.json manager.lock | Out-Null\n"
+        "$rc = $LASTEXITCODE\n"
+        "Write-Log \"robocopy finished with exit code $rc\"\n"
+        "if ($rc -ge 8) {\n"
+        "    Write-Log 'robocopy reported error; running Copy-Item fallback'\n"
+        "    Get-ChildItem -LiteralPath $src -Force | Where-Object {\n"
+        "        $_.Name -notin @('Data','logs','cache','config.json','cookies.json','manager.lock')\n"
+        "    } | ForEach-Object {\n"
+        "        Copy-Item -LiteralPath $_.FullName -Destination $dst -Recurse -Force -ErrorAction SilentlyContinue\n"
+        "    }\n"
+        "}\n"
+        "Start-Sleep -Milliseconds 500\n"
         "if (Test-Path -LiteralPath $exe) {\n"
+        "    Write-Log \"Relaunching $exe\"\n"
         "    Start-Process -FilePath $exe -WorkingDirectory $dst\n"
+        "} else {\n"
+        "    Write-Log \"ERROR: target exe missing at $exe\"\n"
         "}\n"
         "Remove-Item -LiteralPath $src -Recurse -Force -ErrorAction SilentlyContinue\n"
+        "Write-Log 'Update script completed'\n"
     )
 
 
 def launch_windows_self_update(install_dir: Path, staged_root: Path, exe_name: str = 'TiktokStreamKeyGenerator.exe'):
     if sys.platform != 'win32':
         raise RuntimeError('一键覆盖更新仅支持 Windows 独立打包版')
-    script = build_windows_update_powershell(install_dir, staged_root, exe_name, os.getpid())
-    encoded = base64.b64encode(script.encode('utf-16le')).decode('ascii')
+    script_text = build_windows_update_powershell(install_dir, staged_root, exe_name, os.getpid())
+    script_dir = Path(tempfile.gettempdir()) / 'TongdaoLiveUpdate'
+    script_dir.mkdir(parents=True, exist_ok=True)
+    script_path = script_dir / f'apply-update-{os.getpid()}.ps1'
+    # Write with UTF-8 BOM so Windows PowerShell 5.1 always decodes Chinese paths properly
+    script_path.write_bytes(b'\xef\xbb\xbf' + script_text.encode('utf-8'))
+
     ps_exe = str(
         Path(os.environ.get('WINDIR', 'C:/Windows'))
         / 'System32/WindowsPowerShell/v1.0/powershell.exe'
     )
+    # Never combine CREATE_NO_WINDOW with DETACHED_PROCESS (mutually exclusive in CreateProcessW)
+    flags = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0) | getattr(subprocess, 'CREATE_NO_WINDOW', 0)
     subprocess.Popen(
-        [ps_exe, '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
-        cwd=str(Path(tempfile.gettempdir())),
-        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0) | getattr(subprocess, 'DETACHED_PROCESS', 0),
+        [ps_exe, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', str(script_path)],
+        cwd=str(script_dir),
+        creationflags=flags,
         close_fds=True,
     )
-    return encoded
+    return script_path

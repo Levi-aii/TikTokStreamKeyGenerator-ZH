@@ -140,9 +140,10 @@ class SmartFeaturesTests(unittest.TestCase):
             script = self_updater.build_windows_update_powershell(
                 root / '通道直播', staged, 'TiktokStreamKeyGenerator.exe', 9999
             )
-            self.assertIn('/E /IS /IT', script)
+            self.assertIn('/MIR /R:8 /W:1', script)
             self.assertIn('/XD $xdData $xdLogs $xdCache', script)
             self.assertIn('/XF config.json cookies.json manager.lock', script)
+            self.assertIn('self-update.log', script)
             self.assertIn('通道直播', script)
             self.assertIn('Stop-Process -Id $targetPid -Force', script)
 
