@@ -1,4 +1,5 @@
 """In-app one-click self-updater that verifies SHA-256 and preserves user Data/."""
+import base64
 import hashlib
 import os
 import shutil
@@ -60,60 +61,63 @@ def stage_update_zip(zip_path: Path, stage_dir: Path) -> Path:
             if resolved_stage != target and resolved_stage not in target.parents:
                 raise RuntimeError('更新包内包含非法路径，已中止更新')
         zf.extractall(resolved_stage)
-    # Locate directory containing TiktokStreamKeyGenerator.exe
     for exe in resolved_stage.rglob('TiktokStreamKeyGenerator.exe'):
         return exe.parent
     raise RuntimeError('更新包中未找到主程序 TiktokStreamKeyGenerator.exe')
 
 
-def build_windows_update_script(
+def _ps_quote(value: str) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def build_windows_update_powershell(
     install_dir: Path,
     staged_root: Path,
     exe_name: str,
     pid: int,
-    script_path: Path,
-) -> Path:
-    """Write a safe Windows batch updater that waits for exit, copies new files while preserving Data/, and relaunches."""
-    install_dir = Path(install_dir).resolve()
-    staged_root = Path(staged_root).resolve()
-    script_path = Path(script_path)
-    script_path.parent.mkdir(parents=True, exist_ok=True)
-
-    # robocopy excludes Data, logs, cache and user config/cookies files so user state is 100% preserved
-    content = (
-        '@echo off\r\n'
-        'chcp 65001 >nul\r\n'
-        'setlocal\r\n'
-        f'set "TARGET_PID={int(pid)}"\r\n'
-        f'set "SRC={staged_root}"\r\n'
-        f'set "DST={install_dir}"\r\n'
-        f'set "EXE={exe_name}"\r\n'
-        ':wait_loop\r\n'
-        'tasklist /FI "PID eq %TARGET_PID%" 2>nul | find "%TARGET_PID%" >nul\r\n'
-        'if not errorlevel 1 (\r\n'
-        '    timeout /t 1 /nobreak >nul\r\n'
-        '    goto wait_loop\r\n'
-        ')\r\n'
-        'timeout /t 1 /nobreak >nul\r\n'
-        'robocopy "%SRC%" "%DST%" /E /R:5 /W:1 /XD Data logs cache /XF config.json cookies.json manager.lock >nul\r\n'
-        'start "" "%DST%\\%EXE%"\r\n'
-        'rmdir /S /Q "%SRC%" >nul 2>&1\r\n'
-        'del "%~f0" >nul 2>&1\r\n'
+) -> str:
+    """Build a Unicode-safe PowerShell updater script that waits for exit, copies files preserving Data/, and relaunches."""
+    dst = str(Path(install_dir).resolve())
+    src = str(Path(staged_root).resolve())
+    exe_path = str((Path(install_dir).resolve() / exe_name))
+    return (
+        "$ErrorActionPreference = 'SilentlyContinue'\n"
+        f"$targetPid = {int(pid)}\n"
+        f"$src = {_ps_quote(src)}\n"
+        f"$dst = {_ps_quote(dst)}\n"
+        f"$exe = {_ps_quote(exe_path)}\n"
+        "$deadline = (Get-Date).AddSeconds(12)\n"
+        "while ((Get-Date) -lt $deadline) {\n"
+        "    if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }\n"
+        "    Start-Sleep -Milliseconds 300\n"
+        "}\n"
+        "if (Get-Process -Id $targetPid -ErrorAction SilentlyContinue) {\n"
+        "    Stop-Process -Id $targetPid -Force -ErrorAction SilentlyContinue\n"
+        "    Start-Sleep -Milliseconds 500\n"
+        "}\n"
+        "$robocopy = Join-Path $env:WINDIR 'System32\\robocopy.exe'\n"
+        "& $robocopy $src $dst /E /R:5 /W:1 /XD Data logs cache /XF config.json cookies.json manager.lock | Out-Null\n"
+        "Start-Sleep -Milliseconds 400\n"
+        "if (Test-Path -LiteralPath $exe) {\n"
+        "    Start-Process -FilePath $exe -WorkingDirectory $dst\n"
+        "}\n"
+        "Remove-Item -LiteralPath $src -Recurse -Force -ErrorAction SilentlyContinue\n"
     )
-    script_path.write_text(content, encoding='utf-8')
-    return script_path
 
 
 def launch_windows_self_update(install_dir: Path, staged_root: Path, exe_name: str = 'TiktokStreamKeyGenerator.exe'):
     if sys.platform != 'win32':
         raise RuntimeError('一键覆盖更新仅支持 Windows 独立打包版')
-    temp_dir = Path(tempfile.gettempdir())
-    script = temp_dir / f'tk-self-update-{os.getpid()}.bat'
-    build_windows_update_script(install_dir, staged_root, exe_name, os.getpid(), script)
+    script = build_windows_update_powershell(install_dir, staged_root, exe_name, os.getpid())
+    encoded = base64.b64encode(script.encode('utf-16le')).decode('ascii')
+    ps_exe = str(
+        Path(os.environ.get('WINDIR', 'C:/Windows'))
+        / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+    )
     subprocess.Popen(
-        ['cmd.exe', '/c', str(script)],
-        cwd=str(temp_dir),
+        [ps_exe, '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
+        cwd=str(Path(tempfile.gettempdir())),
         creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0) | getattr(subprocess, 'DETACHED_PROCESS', 0),
         close_fds=True,
     )
-    return script
+    return encoded

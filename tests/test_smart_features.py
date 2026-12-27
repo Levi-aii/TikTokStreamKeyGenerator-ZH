@@ -137,12 +137,13 @@ class SmartFeaturesTests(unittest.TestCase):
             staged = self_updater.stage_update_zip(zip_path, root / 'staged')
             self.assertTrue((staged / 'TiktokStreamKeyGenerator.exe').is_file())
 
-            script = self_updater.build_windows_update_script(
-                root / 'install', staged, 'TiktokStreamKeyGenerator.exe', 9999, root / 'upd.bat'
+            script = self_updater.build_windows_update_powershell(
+                root / '通道直播', staged, 'TiktokStreamKeyGenerator.exe', 9999
             )
-            text = script.read_text(encoding='utf-8')
-            self.assertIn('/XD Data logs cache', text)
-            self.assertIn('/XF config.json cookies.json manager.lock', text)
+            self.assertIn('/XD Data logs cache', script)
+            self.assertIn('/XF config.json cookies.json manager.lock', script)
+            self.assertIn('通道直播', script)
+            self.assertIn('Stop-Process -Id $targetPid -Force', script)
 
             # Verify Updater asset selector picks Windows Release zip
             picked = VersionChecker._pick_windows_zip_asset(

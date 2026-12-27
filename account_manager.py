@@ -1292,7 +1292,10 @@ class Manager(QDialog):
             elif kind == 'update_ready':
                 self.self_update_in_flight = False
                 self.status.setText(f'新版本 v{result[1]} 已就绪，正在重启完成更新…')
-                QTimer.singleShot(300, QApplication.instance().quit)
+                self.timer.stop()
+                self.update_timer.stop()
+                QTimer.singleShot(150, lambda: (self.accept(), QApplication.instance().quit()))
+                threading.Timer(2.0, lambda: os._exit(0)).start()
             elif kind == 'update_failed':
                 self.self_update_in_flight = False
                 self.status.setText('自动更新失败：' + result[1])
