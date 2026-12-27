@@ -38,7 +38,9 @@ from PySide6.QtWidgets import (
 from account_nodes import (
     NodeRuntime,
     atomic_json,
+    extract_node_name,
     parse_node,
+    parse_node_with_notes,
     physical_interfaces,
     require_remote_node,
     seal,
@@ -157,13 +159,14 @@ class NodeEditor(QDialog):
         layout.addWidget(self.name)
         self.input = QLineEdit()
         self.input.setEchoMode(QLineEdit.Password)
-        self.input.setPlaceholderText('粘贴节点分享链接（SOCKS5 / HTTP(S) / VLESS / VMess / Trojan / SS / Hysteria2 / TUIC）')
+        self.input.setPlaceholderText('粘贴节点分享链接（自动识别纠错：pinSHA256 / 自签名 / ALPN / 备注名）')
+        self.input.textChanged.connect(self._auto_fill_name_from_link)
         layout.addWidget(self.input)
         layout.addWidget(QLabel('物理出口网卡（不借用电脑 v2ray / TUN）：'))
         self.interface_combo = QComboBox()
         self.interface_combo.addItems(parent.interfaces)
         layout.addWidget(self.interface_combo)
-        hint = QLabel('新增节点会保留旧记录。链接在本机加密保存，不回显。')
+        hint = QLabel('新增节点会保留旧记录，并自动兼容常见非标准参数（如 pinSHA256 / 混合 ALPN / 多余空格）。链接在本机加密保存，不回显。')
         hint.setWordWrap(True)
         layout.addWidget(hint)
         row = QHBoxLayout()
@@ -175,8 +178,17 @@ class NodeEditor(QDialog):
         row.addWidget(cancel)
         row.addWidget(self.apply)
         layout.addLayout(row)
+        self.correction_notes = []
         self.selection.currentIndexChanged.connect(self.update_selection)
         self.update_selection()
+
+    def _auto_fill_name_from_link(self, text):
+        if self.selected_node() is not None:
+            return
+        if not self.name.text().strip():
+            guessed = extract_node_name(text)
+            if guessed:
+                self.name.setText(guessed)
 
     def selected_node(self):
         return next((n for n in self.nodes if n['id'] == self.selection.currentData()), None)
@@ -194,23 +206,29 @@ class NodeEditor(QDialog):
         self.apply.setText('保存并选用' if node else '新增并选用')
 
     def save(self):
+        node = self.selected_node()
         name = self.name.text().strip()
+        if not name and node is None:
+            name = extract_node_name(self.input.text())
+            if name:
+                self.name.setText(name)
         if not name:
             QMessageBox.warning(self, '节点未保存', '请填写节点名称。')
             return
-        node = self.selected_node()
         interface = self.interface_combo.currentText()
         if interface not in self.parent().interfaces and (not node or interface != node['interface']):
             QMessageBox.warning(self, '节点未保存', '请选择可用的物理网卡。')
             return
+        self.correction_notes = []
         if node:
             self.record = {**node, 'name': name, 'interface': interface}
         else:
             link = self.input.text().strip()
             try:
-                parsed = parse_node(link)
+                parsed, notes = parse_node_with_notes(link)
                 require_remote_node(parsed)
                 cipher = seal(link)
+                self.correction_notes = notes
             except ValueError as exc:
                 QMessageBox.warning(self, '节点未保存', str(exc))
                 return
@@ -1038,7 +1056,8 @@ class Manager(QDialog):
                 QMessageBox.warning(self, '保存失败', '无法保存节点列表，原节点未更换。')
                 return
             self.refresh()
-            self.status.setText(a['name'] + '：已选用 ' + record['name'] + '，可点击“检测出口”。')
+            note_suffix = ('（' + '；'.join(d.correction_notes) + '）') if d.correction_notes else ''
+            self.status.setText(a['name'] + '：已选用 ' + record['name'] + note_suffix + '，可点击“检测出口”。')
 
     def open_folder(self):
         a = self.selected()

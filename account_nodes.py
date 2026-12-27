@@ -17,10 +17,33 @@ def b64(text):
     return base64.urlsafe_b64decode(text + '=' * (-len(text) % 4)).decode('utf-8')
 
 
-def parse_node(link):
-    link = link.strip()
+def extract_node_name(link: str) -> str:
+    """Extract URL-decoded #remark from a share link if present."""
+    raw = str(link or '').strip().strip('"\'')
+    if '#' in raw:
+        frag = unquote(raw.rsplit('#', 1)[1]).strip()
+        if frag:
+            return frag[:80]
+    if raw.lower().startswith('vmess://'):
+        try:
+            v = json.loads(b64(raw[8:]))
+            ps = str(v.get('ps') or '').strip()
+            if ps:
+                return ps[:80]
+        except Exception:
+            pass
+    return ''
+
+
+def parse_node_with_notes(link: str) -> tuple[dict, list[str]]:
+    """Parse share link and auto-correct common client quirks, returning (node_dict, correction_notes)."""
+    notes: list[str] = []
+    cleaned = str(link or '').strip().strip('"\'').replace('\r', '').replace('\n', '')
+    if cleaned != str(link or '').strip():
+        notes.append('已自动清理链接首尾引号或换行')
+    link = cleaned
     try:
-        if link.startswith('vmess://'):
+        if link.lower().startswith('vmess://'):
             v = json.loads(b64(link[8:]))
             out = {
                 'type': 'vmess',
@@ -31,20 +54,22 @@ def parse_node(link):
                 'alter_id': int(v.get('aid', 0)),
             }
             transport = v.get('net', 'tcp')
-            tls = v.get('tls') == 'tls'
+            tls = str(v.get('tls', '')).lower() in ('tls', '1', 'true')
             q = {
                 'type': [transport],
                 'path': [v.get('path', '/')],
                 'host': [v.get('host', '')],
                 'sni': [v.get('sni') or v.get('host') or v['add']],
+                'insecure': [str(v.get('skip-cert-verify') or v.get('insecure') or '')],
             }
         else:
             u = urlsplit(link)
             scheme = u.scheme.lower()
-            q = parse_qs(u.query, keep_blank_values=True)
+            raw_q = parse_qs(u.query, keep_blank_values=True)
+            q = {k.lower(): v for k, v in raw_q.items()}
 
             def first(k, default=''):
-                return q.get(k, [default])[0]
+                return q.get(k.lower(), [default])[0]
 
             if scheme == 'ss':
                 if '@' not in u.netloc:
@@ -101,17 +126,19 @@ def parse_node(link):
                 if kind == 'hysteria2':
                     if first('mport'):
                         raise ValueError('暂不支持端口跳跃，请导入单端口节点')
-                    if first('obfs'):
-                        if first('obfs') != 'salamander':
+                    obfs_type = first('obfs').strip().lower()
+                    if obfs_type and obfs_type != 'none':
+                        if obfs_type != 'salamander':
                             raise ValueError('不支持该混淆类型')
-                        out['obfs'] = {'type': 'salamander', 'password': first('obfs-password')}
-                transport = first('type', 'tcp')
-                tls = kind != 'vless' or first('security') in ('tls', 'reality')
+                        obfs_pwd = first('obfs-password') or first('obfs_password')
+                        out['obfs'] = {'type': 'salamander', 'password': obfs_pwd}
+                transport = first('type', 'tcp').lower()
+                tls = kind != 'vless' or first('security').lower() in ('tls', 'reality')
             else:
                 raise ValueError('支持 SOCKS5、HTTP(S)、VLESS、VMess、Trojan、SS、Hysteria2、TUIC 节点链接')
 
         def first(k, default=''):
-            return q.get(k, [default])[0]
+            return q.get(k.lower(), [default])[0]
 
         if not out.get('server') or not 1 <= out['server_port'] <= 65535:
             raise ValueError('节点地址或端口无效')
@@ -119,17 +146,28 @@ def parse_node(link):
             t = {'enabled': True, 'server_name': first('sni') or first('peer') or out['server']}
             insecure_vals = (
                 first('insecure'),
-                first('allowInsecure'),
+                first('allowinsecure'),
                 first('allow_insecure'),
                 first('skip-cert-verify'),
+                first('skip_cert_verify'),
             )
-            if any(str(v).strip().lower() in ('1', 'true', 'yes') for v in insecure_vals):
+            pin_sha256 = first('pinsha256') or first('cert_sha256')
+            verify_peer_zero = first('verify_peer').strip() in ('0', 'false')
+            if any(str(v).strip().lower() in ('1', 'true', 'yes') for v in insecure_vals) or verify_peer_zero:
                 t['insecure'] = True
+            elif pin_sha256:
+                t['insecure'] = True
+                notes.append('识别到自签名证书指纹 pinSHA256，已自动启用 insecure=1')
             if first('alpn'):
-                t['alpn'] = first('alpn').split(',')
+                alpn_list = [item.strip() for item in first('alpn').split(',') if item.strip()]
+                if out['type'] in ('hysteria2', 'tuic') and 'h3' in alpn_list and len(alpn_list) > 1:
+                    alpn_list = ['h3']
+                    notes.append('已自动将 Hysteria2/TUIC 的 ALPN 规范为 h3')
+                if alpn_list:
+                    t['alpn'] = alpn_list
             if first('fp'):
                 t['utls'] = {'enabled': True, 'fingerprint': first('fp')}
-            if first('security') == 'reality':
+            if first('security').lower() == 'reality':
                 if not first('pbk'):
                     raise ValueError('Reality 节点缺少公钥')
                 t['reality'] = {'enabled': True, 'public_key': first('pbk'), 'short_id': first('sid')}
@@ -137,7 +175,7 @@ def parse_node(link):
         if transport in ('ws', 'grpc', 'httpupgrade'):
             t = {'type': transport}
             if transport == 'grpc':
-                t['service_name'] = first('serviceName') or first('path').lstrip('/')
+                t['service_name'] = first('servicename') or first('path').lstrip('/')
             else:
                 t['path'] = first('path', '/')
                 if first('host'):
@@ -149,13 +187,18 @@ def parse_node(link):
         elif transport not in ('tcp', 'none', ''):
             raise ValueError('此版本暂不支持节点的 ' + transport + ' 传输方式')
         out['tag'] = 'account-node'
-        return out
+        return out, notes
     except ValueError as e:
         if any(word in str(e) for word in ('支持', '节点', 'Reality', '地址', '端口')):
             raise
         raise ValueError('节点链接格式无效，请复制完整分享链接') from None
     except Exception:
         raise ValueError('节点链接格式无效，请复制完整分享链接') from None
+
+
+def parse_node(link):
+    node, _ = parse_node_with_notes(link)
+    return node
 
 
 def seal(text):

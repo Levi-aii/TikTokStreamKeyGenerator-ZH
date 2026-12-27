@@ -120,6 +120,19 @@ class MultiAccountTests(unittest.TestCase):
         self.assertNotIn('secret-host.example', redacted)
         self.assertNotIn('mypass123', redacted)
 
+        # Auto-correction for pinSHA256 + mixed ALPN + #remark extraction
+        hy2_link = (
+            'hysteria2://pass@203.0.113.5:31720?security=tls'
+            '&pinSHA256=abcdef123456&sni=www.example.com'
+            '&alpn=h3,h2,http/1.1&obfs=salamander&obfs-password=obfspwd#MyNode-01'
+        )
+        node, notes = account_nodes.parse_node_with_notes(hy2_link)
+        self.assertTrue(node['tls'].get('insecure'))
+        self.assertEqual(node['tls'].get('alpn'), ['h3'])
+        self.assertEqual(node['obfs']['password'], 'obfspwd')
+        self.assertTrue(any('pinSHA256' in n for n in notes))
+        self.assertEqual(account_nodes.extract_node_name(hy2_link), 'MyNode-01')
+
 
 if __name__ == '__main__':
     unittest.main()
