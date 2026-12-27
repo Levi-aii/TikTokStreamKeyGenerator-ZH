@@ -133,6 +133,30 @@ class MultiAccountTests(unittest.TestCase):
         self.assertTrue(any('pinSHA256' in n for n in notes))
         self.assertEqual(account_nodes.extract_node_name(hy2_link), 'MyNode-01')
 
+    def test_nuitka_executable_resolution_and_file_not_found_message(self):
+        import sys
+        from unittest import mock
+        import account_manager
+        from Libs import app_paths
+
+        with tempfile.TemporaryDirectory() as tmp:
+            real_exe = Path(tmp) / 'TiktokStreamKeyGenerator.exe'
+            real_exe.write_bytes(b'MZ')
+            fake_py = Path(tmp) / 'python.exe'
+            with mock.patch.object(app_paths, 'is_frozen_build', return_value=True), \
+                 mock.patch.object(sys, 'executable', str(fake_py)), \
+                 mock.patch.object(sys, 'argv', [str(real_exe)]):
+                # On non-Windows or when GetModuleFileNameW is bypassed, sys.argv[0] resolves to the real exe
+                resolved = Path(app_paths.current_executable_path()).resolve()
+                if sys.platform != 'win32':
+                    self.assertEqual(resolved, real_exe.resolve())
+                else:
+                    self.assertTrue(resolved.is_file())
+
+        msg = account_manager.describe_failure(FileNotFoundError(2, 'No such file', '/tmp/missing-bin.exe'))
+        self.assertIn('missing-bin.exe', msg)
+        self.assertNotIn('FileNotFoundError', msg)
+
 
 if __name__ == '__main__':
     unittest.main()

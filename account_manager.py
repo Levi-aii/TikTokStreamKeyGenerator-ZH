@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import uuid
 import webbrowser
 from pathlib import Path
@@ -47,6 +48,7 @@ from account_nodes import (
     unseal,
 )
 from Libs.account_telemetry import clear_worker_status, read_worker_status, send_stop_live_command
+from Libs.app_paths import current_executable_path
 from Libs.desktop_integration import create_desktop_shortcut, set_windows_app_id
 from Libs.smart_alerts import (
     dispatch_alert,
@@ -65,7 +67,7 @@ def _is_frozen():
 
 
 def base_dir():
-    return Path(sys.executable).parent if _is_frozen() else Path(__file__).parent
+    return Path(current_executable_path()).parent if _is_frozen() else Path(__file__).parent
 
 
 def _app_version():
@@ -656,7 +658,10 @@ class Manager(QDialog):
                 )
                 self.events.put((None, True, ('update_progress', f'正在校验并解压 v{latest}…')))
                 staged_root = stage_update_zip(zip_path, stage_dir)
-                launch_windows_self_update(self.root, staged_root, Path(sys.executable).name)
+                exe_name = Path(current_executable_path()).name
+                if exe_name.lower() in ('python.exe', 'pythonw.exe', ''):
+                    exe_name = 'TiktokStreamKeyGenerator.exe'
+                launch_windows_self_update(self.root, staged_root, exe_name)
                 self.events.put((None, True, ('update_ready', latest)))
             except Exception as exc:
                 self.events.put((None, True, ('update_failed', str(exc))))
@@ -1080,6 +1085,16 @@ class Manager(QDialog):
             try:
                 self.events.put((a['id'], True, action()))
             except Exception as e:
+                try:
+                    log_dir = self.root / 'logs'
+                    log_dir.mkdir(exist_ok=True)
+                    with (log_dir / 'manager-errors.log').open('a', encoding='utf-8') as f:
+                        f.write(
+                            f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] Async action failed ({type(e).__name__}):\n"
+                        )
+                        traceback.print_exception(type(e), e, e.__traceback__, file=f)
+                except OSError:
+                    pass
                 self.events.put((a['id'], False, describe_failure(e)))
 
         threading.Thread(target=worker, daemon=True).start()
@@ -1245,13 +1260,13 @@ class Manager(QDialog):
                     ):
                         env.pop(key, None)
                 command = (
-                    [sys.executable, '--account-worker']
+                    [current_executable_path(), '--account-worker']
                     if _is_frozen()
                     else [sys.executable, str(self.root / 'Launcher.py'), '--account-worker']
                 )
                 child = subprocess.Popen(
                     command,
-                    cwd=profile,
+                    cwd=str(profile),
                     env=env,
                     creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
                 )
@@ -1477,6 +1492,12 @@ def describe_failure(error):
         return '出口检测服务返回 HTTP ' + str(getattr(error.response, 'status_code', '未知')) + '，不据此认定 TikTok 无法连接。'
     if isinstance(error, subprocess.TimeoutExpired):
         return '读取网卡或启动节点超时，请稍后重试。'
+    if isinstance(error, FileNotFoundError):
+        missing = getattr(error, 'filename', None)
+        name = Path(str(missing)).name if missing else ''
+        if name:
+            return f'找不到所需程序或文件：{name}；请确认安装包完整未被杀毒软件拦截。'
+        return '找不到所需程序或文件，请确认安装包完整未被杀毒软件拦截。'
     if isinstance(error, PermissionError):
         return '程序目录或网卡读取权限不足，请检查目录权限。'
     return '本地检测程序错误：' + type(error).__name__ + '；请保留日志以便修复。'

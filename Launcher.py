@@ -15,7 +15,8 @@ def main():
     is_worker = any(x in sys.argv for x in worker_flags)
     if not is_worker and '--check-saved-node' not in sys.argv and '--manager-smoke' not in sys.argv:
         import faulthandler
-        root = Path(sys.executable).parent if _is_frozen() else Path(__file__).parent
+        from Libs.app_paths import current_executable_path
+        root = Path(current_executable_path()).parent if _is_frozen() else Path(__file__).parent
         folder = root / 'logs'
         folder.mkdir(exist_ok=True)
         diagnostic = (folder / 'manager-errors.log').open('a', encoding='utf-8')

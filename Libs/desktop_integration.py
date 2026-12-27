@@ -142,10 +142,12 @@ def create_desktop_shortcut(
     if sys.platform != 'win32':
         return False, '仅支持在 Windows 电脑上创建桌面快捷方式。'
 
+    from Libs.app_paths import current_executable_path, is_frozen_build
+
     root = Path(root_dir).resolve()
-    is_frozen = bool(getattr(sys, 'frozen', False) or globals().get('__compiled__'))
+    is_frozen = is_frozen_build()
     if is_frozen:
-        target = Path(sys.executable).resolve()
+        target = Path(current_executable_path()).resolve()
         arguments = ''
     else:
         exe_candidate = root / 'TiktokStreamKeyGenerator.exe'

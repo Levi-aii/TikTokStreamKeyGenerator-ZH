@@ -21,6 +21,42 @@ def is_frozen_build() -> bool:
     return bool(getattr(sys, "frozen", False) or globals().get("__compiled__"))
 
 
+def current_executable_path() -> str:
+    """Return the real running executable path, safe in Nuitka standalone builds.
+
+    Nuitka standalone intentionally sets sys.executable to a non-existent
+    'python.exe' next to the compiled binary to prevent accidental fork bombs.
+    Use Win32 GetModuleFileNameW and sys.argv[0] first so spawning worker
+    processes, shortcuts, protocol callbacks, and self-updates always target
+    the actual executable.
+    """
+    if is_frozen_build():
+        if sys.platform == "win32":
+            try:
+                import ctypes
+
+                buf = ctypes.create_unicode_buffer(32768)
+                length = ctypes.windll.kernel32.GetModuleFileNameW(None, buf, len(buf))
+                if length > 0 and os.path.isfile(buf.value):
+                    return os.path.abspath(buf.value)
+            except Exception:
+                pass
+        candidates = [
+            sys.argv[0] if sys.argv else "",
+            sys.executable or "",
+        ]
+        if sys.platform == "win32" and sys.executable:
+            candidates.append(
+                os.path.join(os.path.dirname(os.path.abspath(sys.executable)), "TiktokStreamKeyGenerator.exe")
+            )
+        for candidate in candidates:
+            if candidate:
+                path = os.path.abspath(candidate)
+                if os.path.isfile(path):
+                    return path
+    return os.path.abspath(sys.executable)
+
+
 def is_macos_app_bundle() -> bool:
     return sys.platform == "darwin" and is_frozen_build()
 
@@ -41,7 +77,7 @@ def user_data_dir() -> str:
         except OSError:
             pass
     if is_frozen_build():
-        return os.path.dirname(os.path.abspath(sys.executable))
+        return os.path.dirname(current_executable_path())
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 

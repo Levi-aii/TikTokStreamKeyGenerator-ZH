@@ -3452,16 +3452,9 @@ def _is_packaged_app():
 
 
 def _app_executable_path():
-    candidates = [
-        sys.argv[0] if sys.argv else "",
-        sys.executable,
-    ]
-    for candidate in candidates:
-        if candidate:
-            path = os.path.abspath(candidate)
-            if os.path.exists(path):
-                return path
-    return os.path.abspath(sys.executable)
+    from Libs.app_paths import current_executable_path
+
+    return current_executable_path()
 
 
 def _runtime_logs_dir():
@@ -8241,8 +8234,8 @@ class StreamKeyGeneratorWindow(AccentWindow):
         # 3. Register temporary protocol handler. In a frozen/compiled build
         #    (PyInstaller/Nuitka) there is no script file to run — the
         #    executable itself handles --protocol-callback.
-        python_exe = sys.executable
-        if getattr(sys, "frozen", False):
+        python_exe = _app_executable_path()
+        if _is_packaged_app():
             script_path = None
         else:
             script_path = os.path.abspath(__file__)
