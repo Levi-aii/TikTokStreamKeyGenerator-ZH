@@ -1,12 +1,15 @@
 import json
 import os
+import re
 import time
+from itertools import count
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
 from curl_cffi import requests
 from Libs.app_paths import read_signer_config
 from Libs.error_reporting import HostedSignerError, SignerFailureKind
+from Libs.studio_release import fetch_live_studio_latest_version
 
 try:
     from Libs.rapidapi_quota import update_from_headers as _update_quota_headers
@@ -42,6 +45,8 @@ except Exception:
     except Exception:
         _app_logs_dir = None
 
+# LIVE Studio's security SDK numbers the requests it signs from 1 at each start.
+_REQUEST_COUNT = count(1)
 APP_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_RAPIDAPI_URL = "https://tiktok-live-studio-api-signer1.p.rapidapi.com/"
 DEFAULT_RAPIDAPI_HOST = "tiktok-live-studio-api-signer1.p.rapidapi.com"
@@ -161,7 +166,19 @@ def _fallback_khronos(timestamp=None) -> str:
     return str(int(time.time()))
 
 
-def _post_signatures(payload: dict, *, timeout: int = 20) -> dict[str, str]:
+def _adopt_client_versions(data) -> None:
+    """Follow the app release the API signs for (see Libs.client_versions)."""
+    if isinstance(data, dict) and "client_versions" in data:
+        try:
+            from Libs.client_versions import record_published
+            if record_published(data["client_versions"]):
+                _log("client_versions updated from the signing API")
+        except Exception as exc:
+            _log(f"client_versions ignored: {exc}")
+
+
+def _post_signer_json(payload: dict, *, timeout: int = 20, path: str = "signatures") -> tuple[dict, int, int]:
+    """POST to /signatures (or another signer path) and return the checked JSON, HTTP status and elapsed ms."""
     # Circuit breaker: while a recent 429 has the plan rate-limited, fail
     # fast instead of sending requests that are guaranteed to be rejected.
     if _rate_limit_wait_seconds is not None:
@@ -175,7 +192,7 @@ def _post_signatures(payload: dict, *, timeout: int = 20) -> dict[str, str]:
     body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     headers = _headers(base_url)
     try:
-        response = requests.post(urljoin(base_url, "signatures"), headers=headers,
+        response = requests.post(urljoin(base_url, path), headers=headers,
                                  data=body, timeout=timeout, impersonate="chrome")
     except requests.exceptions.RequestException as exc:
         raise HostedSignerError(f'Signing service connection failed: {exc}') from exc
@@ -203,7 +220,7 @@ def _post_signatures(payload: dict, *, timeout: int = 20) -> dict[str, str]:
         # Log the response body: it is the only place RapidAPI explains why
         # a call was rejected (quota vs subscription vs gateway).
         _log(
-            f"path=/signatures status={response.status_code} "
+            f"path=/{path} status={response.status_code} "
             f"elapsed_ms={elapsed_ms} error={detail[:300]}"
         )
         raise HostedSignerError.from_http(
@@ -211,14 +228,91 @@ def _post_signatures(payload: dict, *, timeout: int = 20) -> dict[str, str]:
         )
     if isinstance(data, dict) and data.get("success") is False:
         raise HostedSignerError(str(data.get("error") or data))
+    _adopt_client_versions(data)
+    return data, response.status_code, elapsed_ms
 
+
+def post_sdk_exchange(payload: dict, *, timeout: int = 20) -> dict:
+    """/signatures with sdk_exchange: a signed mssdk request, or TikTok's parsed response."""
+    data, _, elapsed_ms = _post_signer_json(payload, timeout=timeout)
+    if not isinstance(data, dict):
+        raise HostedSignerError("RapidAPI signer returned an invalid SDK exchange response")
+    _log(f"path=/signatures sdk_exchange={payload.get('sdk_exchange', {}).get('exchange')} elapsed_ms={elapsed_ms}")
+    return data
+
+
+def post_signature_items(items: list, *, implementation: str = "mobile", timeout: int = 20) -> list[dict]:
+    """/signatures/batch with independent items, each signed once at its own timestamp.
+
+    Used for Android websocket frames: each item returns only that frame's x-cylons.
+    """
+    mobile_api_ready()
+    if not _should_use_api():
+        raise HostedSignerError("RapidAPI signer key is required for request signing", kind=SignerFailureKind.SUBSCRIPTION)
+    data, status_code, elapsed_ms = _post_signer_json({"implementation": implementation, "items": items},
+                                                      timeout=timeout, path="signatures/batch")
+    signatures = data.get("signatures") if isinstance(data, dict) else None
+    if not isinstance(signatures, list) or len(signatures) != len(items):
+        raise HostedSignerError("RapidAPI signer returned an invalid signature batch")
+    out = []
+    for item in signatures:
+        headers = item.get("headers") if isinstance(item, dict) else None
+        if not isinstance(headers, dict) or not isinstance(headers.get("x-cylons"), str) or not headers["x-cylons"]:
+            raise HostedSignerError("Hosted API does not return websocket x-cylons signatures yet.")
+        out.append({"id": str(item.get("id", "")), "timestamp": int(item.get("timestamp", 0)),
+                    "x-cylons": headers["x-cylons"]})
+    _log(f"path=/signatures/batch status={status_code} elapsed_ms={elapsed_ms} items={len(items)}")
+    return out
+
+
+def mobile_signature_payload(timestamp, aid, *, device_id, url, request_headers, body_base64, install_id,
+                             sdk_context=None, local_id=1877999593, implementation='mobile'):
+    """The /signatures payload of one Android or iOS request (as signature_headers sends it)."""
+    payload = {"timestamp": int(_fallback_khronos(timestamp)), "aid": str(aid), "device_id": str(device_id or ""),
+               "license_id": int(local_id), "params": "", "stub": "", "implementation": implementation, "url": url,
+               "headers": request_headers or {}, "body_base64": body_base64, "install_id": str(install_id or '')}
+    if sdk_context is not None:
+        payload['sdk_context'] = sdk_context
+    return payload
+
+
+def post_request_signature_items(payloads: list, *, timeout: int = 20) -> list[dict[str, str]]:
+    """/signatures/batch with several HTTP requests' signing payloads: one API call, signed headers per item.
+
+    Used to sign the token beat together with the request it goes out before, so it costs no extra call.
+    """
+    mobile_api_ready()
+    if not _should_use_api():
+        raise HostedSignerError("RapidAPI signer key is required for request signing", kind=SignerFailureKind.SUBSCRIPTION)
+    items = [{**payload, 'id': str(index)} for index, payload in enumerate(payloads)]
+    data, _, elapsed_ms = _post_signer_json({"implementation": items[0].get('implementation', 'mobile'),
+                                             "items": items}, timeout=timeout,
+                                            path="signatures/batch")
+    signatures = data.get("signatures") if isinstance(data, dict) else None
+    if not isinstance(signatures, list) or len(signatures) != len(items):
+        raise HostedSignerError("RapidAPI signer returned an invalid signature batch")
+    out = []
+    for item in signatures:
+        try:
+            headers = _normalize_headers(item if isinstance(item, dict) else {})
+        except ValueError as exc:
+            raise HostedSignerError(str(exc)) from exc
+        if not headers.get('x-gorgon'):
+            raise HostedSignerError('Hosted API does not return mobile x-gorgon signatures yet.')
+        out.append(headers)
+    _log(f"path=/signatures/batch requests={len(items)} elapsed_ms={elapsed_ms}")
+    return out
+
+
+def _post_signatures(payload: dict, *, timeout: int = 20) -> dict[str, str]:
+    data, status_code, elapsed_ms = _post_signer_json(payload, timeout=timeout)
     try:
         headers = _normalize_headers(data)
     except ValueError as exc:
         raise HostedSignerError(str(exc)) from exc
     _log(
         "path=/signatures "
-        f"status={response.status_code} elapsed_ms={elapsed_ms} "
+        f"status={status_code} elapsed_ms={elapsed_ms} "
         f"khronos={headers['x-khronos']} "
         f"ladon_len={len(headers['x-ladon'])} argus_len={len(headers['x-argus'])} "
         f"params_type={type(payload.get('params')).__name__} "
@@ -255,6 +349,11 @@ def signature_headers(
         "params": params or "",
         "stub": x_ss_stub or "",
     }
+    if implementation == 'pc':
+        # The SDK signs with the installed release even when the query names another version.
+        release = re.search(r'(?:^|&)version_code=(\d+\.\d+\.\d+)(?=&|$)', params) if isinstance(params, str) else None
+        payload.update(app_version=release[1] if release else fetch_live_studio_latest_version(),
+                       request_count=next(_REQUEST_COUNT))
     if implementation in ('mobile', 'ios'):
         payload.update(implementation=implementation, url=url, headers=request_headers or {},
                        body_base64=body_base64, install_id=str(install_id or ''))

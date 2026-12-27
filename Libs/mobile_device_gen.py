@@ -18,30 +18,50 @@ class MobileRegistrationNotIssued(ValueError):
 
 # Coherent model/OS/display combinations rather than independently randomized
 # hardware fields. Generated values are saved once with this installation.
+# Builds: each model's current release (December 2026), from Google's OTA metadata,
+# Samsung's November firmware (S911BXXSAGZK4) and OnePlus's OxygenOS 17 OTA.
 ANDROID_HARDWARE_PROFILES = (
-    {'model': 'Pixel 8', 'brand': 'google', 'manufacturer': 'Google',
-     'os_version': '14', 'os_api': '34', 'resolution': '2400x1080', 'dpi': '420'},
-    {'model': 'Pixel 7', 'brand': 'google', 'manufacturer': 'Google',
-     'os_version': '13', 'os_api': '33', 'resolution': '2400x1080', 'dpi': '420'},
-    {'model': 'SM-S911B', 'brand': 'samsung', 'manufacturer': 'samsung',
-     'os_version': '13', 'os_api': '33', 'resolution': '2340x1080', 'dpi': '420'},
-    {'model': 'CPH2583', 'brand': 'OnePlus', 'manufacturer': 'OnePlus',
-     'os_version': '14', 'os_api': '34', 'resolution': '3168x1440', 'dpi': '560'},
+    {'model': 'Pixel 8', 'brand': 'google', 'manufacturer': 'Google', 'os_version': '17', 'os_api': '37',
+     'build_id': 'CP4A.261205.008.B2', 'resolution': '2400x1080', 'dpi': '420'},
+    {'model': 'Pixel 7', 'brand': 'google', 'manufacturer': 'Google', 'os_version': '17', 'os_api': '37',
+     'build_id': 'CP4A.261205.008.B2', 'resolution': '2400x1080', 'dpi': '420'},
+    {'model': 'SM-S911B', 'brand': 'samsung', 'manufacturer': 'samsung', 'os_version': '17', 'os_api': '37',
+     'build_id': 'CP2A.260605.016', 'resolution': '2340x1080', 'dpi': '420'},
+    {'model': 'CPH2583', 'brand': 'OnePlus', 'manufacturer': 'OnePlus', 'os_version': '17', 'os_api': '37',
+     'build_id': 'CP2A.260605.016', 'resolution': '3168x1440', 'dpi': '560'},
 )
+# OS of the earlier presets (no build ID saved). Devices created from them take the
+# update on their next load, as the phone would; imported or edited OS values stay.
+_EARLIER_PRESET_OS = {'Pixel 8': ('14', '34'), 'Pixel 7': ('13', '33'), 'SM-S911B': ('13', '33'),
+                      'CPH2583': ('14', '34')}
 
 
-def generate_mobile_fingerprint():
+def _system_zone(region=''):
+    """This PC's timezone, and the chosen region (else the PC's locale country), as the plugin does."""
+    offset, name, country = 0, '', ''
+    try:
+        from PySide6.QtCore import QDateTime, QLocale, QTimeZone
+        offset = QDateTime.currentDateTime().offsetFromUtc()
+        name = bytes(QTimeZone.systemTimeZoneId()).decode(errors='ignore')
+        country = QLocale.system().name().partition('_')[2]
+    except Exception:
+        offset = time.localtime().tm_gmtoff or 0
+    chosen = str(region or '').strip()
+    if len(chosen) == 2 and chosen.isascii() and chosen.isalpha():
+        country = chosen
+    country = country.upper() if len(country) == 2 and country.isascii() and country.isalpha() else 'US'
+    return {'timezone': str(int(offset / 3600)), 'timezone_name': name or 'Etc/UTC', 'tz_offset': int(offset),
+            'region': country}
+
+
+def generate_mobile_fingerprint(region=''):
     fingerprint = dict(secrets.choice(ANDROID_HARDWARE_PROFILES))
-    fingerprint.update(secrets.choice((
-        {'timezone': '0', 'timezone_name': 'Etc/UTC', 'tz_offset': 0, 'region': 'US'},
-        {'timezone': '1', 'timezone_name': 'Africa/Tunis', 'tz_offset': 3600, 'region': 'TN'},
-        {'timezone': '9', 'timezone_name': 'Asia/Tokyo', 'tz_offset': 32400, 'region': 'JP'},
-    )))
+    fingerprint.update(_system_zone(region))
     fingerprint.update(cpu_abi='arm64-v8a', language='en')
     return fingerprint
 
 
-def generate_mobile_device(*, fingerprint=None):
+def generate_mobile_device(*, fingerprint=None, region=''):
     if fingerprint is not None and not isinstance(fingerprint, dict):
         raise ValueError('fingerprint must be an object')
     android_id = secrets.token_hex(8)
@@ -49,12 +69,16 @@ def generate_mobile_device(*, fingerprint=None):
         'aid': '1233', 'device_id': '', 'install_id': '',
         'identifiers': {'android_id': android_id, 'openudid': android_id,
                         'clientudid': str(uuid.uuid4()), 'cdid': str(uuid.uuid4())},
-        'fingerprint': {**generate_mobile_fingerprint(), **copy.deepcopy(fingerprint or {})},
+        'fingerprint': {**generate_mobile_fingerprint(region), **copy.deepcopy(fingerprint or {})},
     }
 
 
-def complete_mobile_device_profile(record=None):
-    """Fill hidden installation fields once, preserving imported/saved values."""
+def complete_mobile_device_profile(record=None, region=''):
+    """Fill hidden installation fields once, preserving imported/saved values.
+
+    ``region`` (the GUI's region box) sets the country of a newly created device; a saved
+    device keeps its own.
+    """
     local = copy.deepcopy({} if record is None else record)
     if not isinstance(local, dict):
         raise ValueError('device_profile must be an object')
@@ -65,7 +89,12 @@ def complete_mobile_device_profile(record=None):
     # Reuse a matching preset when completing an imported partial fingerprint.
     preset = next((dict(p) for p in ANDROID_HARDWARE_PROFILES
                    if p['model'] == fingerprint.get('model')), None)
-    generated = generate_mobile_device(fingerprint=fingerprint)
+    earlier = _EARLIER_PRESET_OS.get(str(fingerprint.get('model')))
+    if (preset is not None and earlier and not fingerprint.get('build_id')
+            and (str(fingerprint.get('os_version')), str(fingerprint.get('os_api'))) == earlier):
+        for key in ('os_version', 'os_api', 'build_id'):
+            fingerprint.pop(key, None)
+    generated = generate_mobile_device(fingerprint=fingerprint, region=region)
     if preset is not None:
         generated['fingerprint'].update({**preset, **fingerprint})
     generated['identifiers'].update({k: v for k, v in identifiers.items() if v})
@@ -139,14 +168,17 @@ def build_mobile_registration(record, *, timestamp_ms=None, req_id=None,
             raise ValueError()
     except (ValueError, TypeError) as exc:
         raise ValueError('Android API level must be an integer between 1 and 100') from exc
-    version = str(record.get('app_version', '47.9.3'))
+    from Libs import client_versions
+    release = client_versions.android_release()
+    version = str(record.get('app_version', release['app_version']))
     # Register#doRegister overwrites header version_code with dotted version.
     if not re.fullmatch(r'[0-9]+(?:\.[0-9]+){2}', version):
         raise ValueError('Android app_version must have three numeric components')
     version_code = 0
     for component in version.split('.'):
         version_code = version_code * 100 + int(component)
-    install_version = int(record.get('version_code', '2024709030'))
+    install_version = int(record.get('version_code', release['manifest_version_code']))
+    git_hash, applog_version, applog_code = client_versions.applog_values(version)
     instant = int(time.time() * 1000) if timestamp_ms is None else timestamp_ms
     if isinstance(instant, bool) or not isinstance(instant, int) or instant < 0:
         raise ValueError('timestamp_ms must be a nonnegative integer')
@@ -159,8 +191,8 @@ def build_mobile_registration(record, *, timestamp_ms=None, req_id=None,
         'os': 'Android', 'os_version': str(fp['os_version']), 'os_api': os_api,
         'device_model': str(fp['model']), 'device_brand': str(fp['brand']),
         'openudid': str(ids.get('openudid') or android_id), 'clientudid': ids['clientudid'],
-        'cdid': ids['cdid'], 'git_hash': '43cd1bf', 'sdk_version_code': 205140690,
-        'sdk_target_version': 30, 'sdk_version': '2.5.14.6', 'sdk_flavor': 'i18nInner',
+        'cdid': ids['cdid'], 'git_hash': git_hash, 'sdk_version_code': applog_code,
+        'sdk_target_version': 30, 'sdk_version': applog_version, 'sdk_flavor': 'i18nInner',
         'guest_mode': 0, 'is_system_app': 0, 'req_id': request_id,
         'apk_first_install_time': record.get('apk_first_install_time', instant),
     }
@@ -212,8 +244,8 @@ def build_mobile_registration(record, *, timestamp_ms=None, req_id=None,
         headers['x-bd-content-encoding'] = 'gzip'
     if encoding in ('json-gzip', 'json'):
         headers['x-ss-req-ticket'] = str(instant)
-    if record.get('user_agent'):
-        headers['user-agent'] = str(record['user_agent'])
+    headers['user-agent'] = str(record.get('user_agent') or client_versions.cronet_user_agent(
+        install_version, fp['os_version'], fp['model'], fp.get('build_id')))
     return {'url': 'https://' + host + '/service/2/device_register/?' + urlencode(params),
             'headers': headers, 'payload': {'header': header, 'magic_tag': 'ss_app_log', '_gen_time': instant}}
 
@@ -256,7 +288,7 @@ def _new_http_session():
     except ImportError:
         import requests
         return requests.Session()
-    return curl_requests.Session(impersonate='chrome')
+    return curl_requests.Session(impersonate='chrome', default_headers=False)
 
 
 def register_mobile_device(record, *, session=None, prepare=None, timeout=25):
@@ -318,3 +350,85 @@ def register_mobile_device_identifiers(session=None, timeout=25, *, device_profi
     if return_profile:
         return registered
     return registered['device_id'], registered['install_id']
+
+
+ACTIVATION_PATH = '/service/2/app_alert_check/'
+ANDROID_PACKAGE = 'com.zhiliaoapp.musically'
+
+
+def ttnet_resolution(value):
+    """The screen size as the app's request parameters carry it: width*height (profile "2400x1080" -> "1080*2400")."""
+    text = str(value or '')
+    if 'x' in text:
+        height, _, width = text.partition('x')
+        return f'{width}*{height}'
+    return text
+
+
+def _java_gzip(raw):
+    """GZIPOutputStream's output: default level, no file time, OS byte 0."""
+    compressed = gzip.compress(raw, compresslevel=6, mtime=0)
+    return compressed[:9] + b'\x00' + compressed[10:]
+
+
+def _android_base64(data):
+    """Android's Base64.encode(data, URL_SAFE): padded, with a newline after every 76 characters and at the end."""
+    text = base64.urlsafe_b64encode(data).decode('ascii')
+    return ''.join(text[index:index + 76] + '\n' for index in range(0, len(text), 76))
+
+
+def _raw_offset_hours(timezone_name, fallback):
+    """TimeZone.getRawOffset() in hours as a Java float prints it (standard time, so no daylight saving)."""
+    try:
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        zone = ZoneInfo(str(timezone_name))
+        now = datetime.now(zone)
+        hours = (now.utcoffset() - now.dst()).total_seconds() / 3600
+    except Exception:
+        hours = float(fallback or 0)
+    return repr(max(-12.0, min(12.0, float(hours))))
+
+
+def build_mobile_activation(record, device_state=None, *, host=None, now_ms=None, req_id=None, seed=None):
+    """AppLog's activation (app_alert_check) as TikTok 48.2.4 sends it at each start.
+
+    The app builds its AppLog query (its common parameters, then req_id, timezone, package,
+    SIM and boot time), keeps aid and device_id readable and sends the whole query gzipped
+    and ttEncrypted as tt_info. device_state is the device's saved security-SDK state: its
+    boot time and SIM, so activation reports what the SDK does. Values without a source here
+    (carrier name, Google advertising ID, the app's extra AppLog parameters) are left out.
+    Returns the URL without a query and the query's (name, value) pairs.
+    """
+    from Libs.client_profiles import mobile_record_defaults, mobile_version_params
+    from .mobile_log_encrypt_codec import tt_encrypt
+    if not record.get('app_version'):
+        record = mobile_record_defaults(record)
+    fp, ids = record.get('fingerprint', {}), record.get('identifiers', {})
+    state = device_state if isinstance(device_state, dict) else {}
+    now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    versions = mobile_version_params(record)
+    pairs = [('device_platform', 'android'), ('os', 'android'), ('ssmix', 'a'), ('_rticket', str(now_ms)),
+             ('cdid', ids.get('cdid')), ('channel', 'googleplay'), ('aid', str(record.get('aid') or '1233')),
+             ('app_name', 'musical_ly'), ('version_code', versions.get('version_code')),
+             ('version_name', versions.get('version_name')),
+             ('manifest_version_code', versions.get('manifest_version_code')),
+             ('update_version_code', versions.get('update_version_code')),
+             ('resolution', ttnet_resolution(fp.get('resolution'))), ('dpi', fp.get('dpi')),
+             ('device_type', fp.get('model')), ('device_brand', fp.get('brand')), ('language', fp.get('language') or 'en'),
+             ('os_api', fp.get('os_api')), ('os_version', str(fp.get('os_version') or '')[:10]), ('ac', 'wifi'),
+             ('iid', record.get('install_id')), ('device_id', record.get('device_id')), ('openudid', ids.get('openudid')),
+             ('req_id', str(uuid.uuid4()) if req_id is None else str(uuid.UUID(str(req_id)))),
+             ('timezone', _raw_offset_hours(fp.get('timezone_name'), fp.get('timezone'))),
+             ('package', ANDROID_PACKAGE), ('real_package_name', ANDROID_PACKAGE)]
+    if state.get('sim_operator'):
+        pairs += [('mcc_mnc', state['sim_operator']), ('sim_region', str(fp.get('region') or '').lower())]
+    if state.get('boot_time'):
+        # currentTimeMillis() - elapsedRealtime(): the boot time, give or take the call's few milliseconds.
+        pairs.append(('custom_bt', str(int(state['boot_time']) * 1000 + secrets.randbelow(10))))
+    # Uri.getQuery(): the query decoded, so the encrypted text has plain values.
+    inner = '&'.join(f'{name}={value}' for name, value in pairs if value not in (None, ''))
+    tt_info = _android_base64(tt_encrypt(_java_gzip(inner.encode('utf-8')), seed=seed))
+    host = host or record.get('registration_options', {}).get('host') or REGISTRATION_HOSTS[0]
+    return f'https://{host}{ACTIVATION_PATH}', [('aid', str(record.get('aid') or '1233')),
+                                                ('device_id', str(record.get('device_id'))), ('tt_info', tt_info)]

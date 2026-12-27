@@ -14,19 +14,22 @@ def has_registered_ids(record):
     return True
 
 
-def prepare_device_profiles(records):
-    """Generate missing local fields; never rotate an existing installation."""
+def prepare_device_profiles(records, region=''):
+    """Generate missing local fields; never rotate an existing installation.
+
+    A newly created mobile device takes ``region`` (the region box), else this PC's locale.
+    """
     result = copy.deepcopy(records)
     pc = result.setdefault('pc', {})
     fingerprint = pc.get('fingerprint', {})
     identifiers = pc.get('identifiers', {})
     if not isinstance(fingerprint, dict) or not isinstance(identifiers, dict):
         raise ValueError('PC fingerprint and identifiers must be objects')
-    generated_uuid, generated_serial = generate_private_pc_identifiers()
-    pc['identifiers'] = {'pc_uuid': generated_uuid, 'pc_serial': generated_serial,
-                         **{k: v for k, v in identifiers.items() if v not in ('', None)}}
     pc['fingerprint'] = {**generate_desktop_fingerprint(),
                          **{k: v for k, v in fingerprint.items() if v not in ('', None)}}
+    generated_uuid, generated_serial = generate_private_pc_identifiers(pc['fingerprint'])
+    pc['identifiers'] = {'pc_uuid': generated_uuid, 'pc_serial': generated_serial,
+                         **{k: v for k, v in identifiers.items() if v not in ('', None)}}
     mobile = result.get('mobile', {})
     if mobile_platform(mobile) != 'android':
         # Migrate the earlier compatibility-only iOS selection: those IDs and
@@ -37,5 +40,5 @@ def prepare_device_profiles(records):
             mobile = switch_mobile_platform(mobile, platform)
         result['mobile'] = mobile_record_defaults(mobile)
     else:
-        result['mobile'] = mobile_record_defaults(complete_mobile_device_profile(mobile))
+        result['mobile'] = mobile_record_defaults(complete_mobile_device_profile(mobile, region))
     return result

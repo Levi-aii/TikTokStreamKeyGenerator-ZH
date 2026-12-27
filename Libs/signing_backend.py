@@ -46,6 +46,38 @@ def _local_frame_options(record):
     return {'captured_rule': bool(context.get('captured_rule_1008'))}
 
 
+def signature_headers_batch(entries, aid='1233', *, device_profile, device_id=None, install_id=None):
+    """Sign several Android requests in one signing-API call; entries: [{timestamp, url, headers, body}].
+
+    Each request keeps its own security-SDK state (request index), in order, as separate calls would.
+    """
+    implementation = signing_implementation('mobile', device_profile)
+    if implementation not in ('mobile', 'ios') or len(entries) == 1 or is_development():
+        return [signature_headers(entry['timestamp'], aid, implementation='mobile', device_profile=device_profile,
+                                  url=entry['url'], headers=entry['headers'], body=entry['body'],
+                                  device_id=device_id, install_id=install_id) for entry in entries]
+    from Libs import sdk_session
+    from Libs.signers import mobile_signature_payload, post_request_signature_items
+    if implementation == 'ios':
+        device_profile = mobile_record_defaults(device_profile)
+    base_context = (device_profile or {}).get('header_sdk')
+    payloads = []
+    for entry in entries:
+        context = base_context
+        if implementation == 'mobile' and sdk_session.applies(device_profile):
+            user_agent = next((v for k, v in (entry['headers'] or {}).items() if str(k).lower() == 'user-agent'), '')
+            sdk_session.ensure(device_profile, user_agent)
+            state = sdk_session.next_state(device_profile['device_id'])
+            if state is not None:
+                context = {**(context or {}), 'sdk_state': state}
+        body = entry['body']
+        payloads.append(mobile_signature_payload(
+            entry['timestamp'], aid, device_id=device_id, url=entry['url'], request_headers=entry['headers'],
+            body_base64=base64.b64encode(body).decode() if body is not None else None, install_id=install_id,
+            sdk_context=context, implementation=implementation))
+    return post_request_signature_items(payloads)
+
+
 def signature_headers(timestamp, aid='8311', *, implementation='pc', device_profile=None,
                       url=None, headers=None, body=None, install_id=None, sdk_context=None, **kwargs):
     implementation = signing_implementation(implementation, device_profile)
@@ -76,9 +108,36 @@ def signature_headers(timestamp, aid='8311', *, implementation='pc', device_prof
     from Libs.signers import signature_headers as hosted
     if implementation == 'pc':
         return hosted(timestamp, aid, **kwargs)
+    if implementation == 'mobile' and device_profile is not None:
+        from Libs import sdk_session
+        if sdk_session.applies(device_profile):
+            user_agent = next((v for k, v in (headers or {}).items() if str(k).lower() == 'user-agent'), '')
+            sdk_session.ensure(device_profile, user_agent)
+            state = sdk_session.next_state(device_profile['device_id'])
+            if state is not None:
+                sdk_context = {**(sdk_context or {}), 'sdk_state': state}
     return hosted(timestamp, aid, implementation=implementation, url=url,
                   request_headers=headers, body_base64=base64.b64encode(body).decode() if body is not None else None,
                   install_id=install_id, sdk_context=sdk_context, **kwargs)
+
+
+def websocket_signatures(items, *, device_profile):
+    """X-Cylons for Android websocket handshakes and uplink frames, in one signer request.
+
+    Each item is {id, url, timestamp[, body]}: the handshake URL with its query, or a frame
+    signed with the socket URL without its query and the frame payload as body.
+    """
+    items = list(items)
+    if is_development():
+        signer = _local_mobile(device_profile)
+        return [{'id': str(item['id']), 'timestamp': int(item['timestamp']),
+                 'x-cylons': signer.signature_headers(int(item['timestamp']), url=item['url'],
+                                                      body=item.get('body'))['x-cylons']} for item in items]
+    from Libs.signers import post_signature_items
+    return post_signature_items([
+        {'id': str(item['id']), 'url': item['url'], 'timestamp': int(item['timestamp']),
+         **({'body_base64': base64.b64encode(item['body']).decode()} if item.get('body') is not None else {})}
+        for item in items])
 
 
 def frame_sign(payload, *, implementation='pc', device_profile=None, **options):

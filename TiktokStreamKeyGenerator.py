@@ -45,7 +45,7 @@ from urllib.parse import urlencode
 
 import requests
 try:
-    from curl_cffi import requests as curl_requests
+    from curl_cffi import CurlOpt, requests as curl_requests
     from curl_cffi.requests import exceptions as curl_exceptions
 except Exception:
     curl_requests = None
@@ -101,12 +101,16 @@ from Libs.device_profiles import has_registered_ids, prepare_device_profiles
 from Libs.domain_routing import (
     STUDIO_SEC_CH_UA,
     attach_webcast_ntp_t0,
+    axios_query,
     build_common_headers,
     build_endpoint,
     build_live_studio_browser_version,
     get_synced_unix_seconds,
     resolve_api_host_candidates,
+    resolve_host,
     resolve_webcast_base_url,
+    studio_ttnet_headers,
+    ttnet_trace_id,
     resolve_webcast_host_candidates,
     update_ntp_from_response,
 )
@@ -117,9 +121,14 @@ from Libs.device_gen import (
 from Libs.studio_release import fetch_live_studio_latest_version, studio_webcast_sdk_version
 from Libs.signing_backend import signature_headers, is_development
 from Libs.ios_device_gen import register_ios_device_identifiers
-from Libs.client_profiles import (ClientImplementation, MOBILE_PLATFORMS, device_records,
-                                  mobile_record_defaults, normalize_device_type, switch_mobile_platform)
-from Libs.mobile_requests import create_room_form, MOBILE_BROADCAST_MODES, MOBILE_ORIENTATIONS
+from Libs import passport_token
+from Libs.client_profiles import (ANDROID_WEBCAST_ONLY_PARAMS, DSIGN_HEADER_LEAD, ClientImplementation, MOBILE_PLATFORMS, android_param_order, android_query,
+                                  android_request_headers,
+                                  device_records, mobile_platform, mobile_record_defaults, normalize_device_type,
+                                  switch_mobile_platform, IOS_FOREIGN_PARAMS, ios_common_params, ios_query, ios_user_agent)
+from Libs.mobile_requests import (anchor_ping_form, create_room_form, decode_protobuf_status_response,
+                                  ios_status_form, java_hashmap_order, new_go_live_session_id,
+                                  MOBILE_BROADCAST_MODES, MOBILE_ORIENTATIONS)
 from Libs.live_settings import CONTENT_DISCLOSURES, LiveSettings
 from Libs.desktop_tns import DesktopTnsReporter, relay_has_video, session_cookie
 from Libs.live_management import LiveManagement
@@ -141,17 +150,19 @@ from Updater import VersionChecker
 
 
 CURL_CFFI_IMPERSONATE = "chrome"
+STUDIO_LOGIN_CHECK_URL = "https://www.tiktok.com/passport/account/info/v2/"
 
 
 def _new_http_session():
     if curl_requests is not None:
-        return curl_requests.Session(impersonate=CURL_CFFI_IMPERSONATE)
+        # Chrome's TLS only: its page-navigation headers do not belong in app requests.
+        return curl_requests.Session(impersonate=CURL_CFFI_IMPERSONATE, default_headers=False)
     return requests.Session()
 
 
 def _http_get(url, **kwargs):
     if curl_requests is not None:
-        return curl_requests.get(url, impersonate=CURL_CFFI_IMPERSONATE, **kwargs)
+        return curl_requests.get(url, impersonate=CURL_CFFI_IMPERSONATE, default_headers=False, **kwargs)
     return requests.get(url, **kwargs)
 
 
@@ -239,6 +250,26 @@ ANCHOR_STATUS_FINISH = 4
 PING_ANCHOR_TIMEOUT_SECONDS = 2.5
 ROOM_HAS_FINISHED_CODES = {"30003", "30003001"}
 ROOM_IS_LIVING_CODE = "4003150"
+# Android go-live session IDs per room this run (the app keeps one from create to finish).
+_GO_LIVE_SESSIONS = {}
+# Rooms whose push start (stream_status 1) was reported this run.
+_STREAM_STATUS_STARTED = set()
+
+
+def _remember_go_live_session(room_id, session_id):
+    if room_id and session_id:
+        _GO_LIVE_SESSIONS[str(room_id)] = session_id
+
+
+def _go_live_session(room_id):
+    """The room's go-live session ID; a resumed room (created before this run) gets a new one."""
+    return _GO_LIVE_SESSIONS.setdefault(str(room_id), new_go_live_session_id())
+
+
+# Android activations this run, per device ID: when last attempted and whether one succeeded.
+_ANDROID_ACTIVATIONS = {}
+_IOS_LAUNCHED = set()   # iOS devices whose launch requests this run sent
+_ANDROID_ACTIVATION_LOCK = threading.Lock()
 PERCEPTION_VIOLATION_SCENES = (7, 10, 16)
 ACCOUNT_INFO_TIMEOUT_MS = 60000
 LOCAL_PROXY_DEFAULT_PORT = int(os.environ.get("TK_RTMP_BASE", "19350") or "19350")
@@ -415,6 +446,8 @@ def _build_signature_headers(timestamp, aid="8311", params=None, x_ss_stub=None)
     if _param_value(params, 'device_platform') in ('android', 'iphone', 'ipad'):
         return {}
     device_id = _param_value(params, "device_id")
+    if isinstance(params, dict):
+        params = axios_query(params)  # the exact text _request_json sends
     return signature_headers(
         timestamp,
         aid,
@@ -536,6 +569,24 @@ def _encode_multipart_form_data(fields, files, boundary=None):
     return boundary, b"".join(chunks)
 
 
+
+def _java_gzip(data):
+    """gzip as Java's GZIPOutputStream writes it (no name, time 0, OS 0)."""
+    import gzip as _gzip
+    out = _gzip.compress(data, compresslevel=6, mtime=0)
+    return out[:9] + b'\x00' + out[10:]
+
+
+def device_guard_server_data(value):
+    """tt-device-guard-server-data: Base64 JSON {device_token, dtoken_sign}, or None."""
+    try:
+        data = json.loads(base64.b64decode(str(value or '')))
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, dict) or not data.get('device_token') or not data.get('dtoken_sign'):
+        return None
+    return {'device_token': str(data['device_token']), 'dtoken_sign': str(data['dtoken_sign'])}
+
 class Stream:
     def __init__(self, cookies_path=None, *, device_type=None, device_profile=None):
         config = _load_config_file()
@@ -546,11 +597,31 @@ class Stream:
         self.client = ClientImplementation(kind, record)
         self.s = _new_http_session()
         if self.client.kind == 'mobile':
+            if curl_requests is not None:
+                # The mobile signature covers the Cookie header, so requests set it themselves.
+                # Emptying curl's own jar keeps it from sending a second one.
+                self.s.curl_options = {**self.s.curl_options, CurlOpt.COOKIELIST: b"ALL"}
             self.s._tiktok_tnc_params = {key: value for key, value in self.client.mobile_params(
                 device_id=self.client.record.get('device_id', ''),
                 install_id=self.client.record.get('install_id', '')).items()
                 if key in ('aid', 'device_id', 'iid', 'device_platform', 'version_code', 'version_name',
                            'ttnet_version', 'cronet_version')}
+            if mobile_platform(self.client.record) != 'android':
+                latest = passport_token.ios_install_id(self.client.record.get('device_id', ''))
+                if latest:
+                    self.client.record['install_id'] = latest   # the install ID of the device's latest registration
+                # TikTok iOS's TTNet: its own TNC host, query and headers.
+                from Libs.client_profiles import IOS_TNC_ENDPOINTS, ios_tnc_params
+                self.s._tiktok_tnc_params = ios_tnc_params(self.client.record)
+                self.s._tiktok_tnc_exact = True
+                self.s._tiktok_tnc_endpoints = IOS_TNC_ENDPOINTS
+                self.s._tiktok_tnc_headers = self._ios_tnc_headers
+            elif self.s._tiktok_tnc_params.get('device_platform') == 'android':
+                # TTNet's own config request names its network stack (webcast requests do not).
+                from Libs import client_versions
+                release = client_versions.android_release()
+                for key in ('ttnet_version', 'cronet_version'):
+                    self.s._tiktok_tnc_params[key] = str(self.client.record.get(key) or release[key])
             self._apply_live_studio_headers()
         else:
             self.s.headers.update(build_common_headers(self.s))
@@ -675,6 +746,19 @@ class Stream:
                   or country_code(self._cookie_value('store-country-code')))
         return {'x-tt-store-region': region} if region else {}
 
+    def _studio_transport_headers(self, url, headers, has_body):
+        """Complete a desktop request's headers for the network layer LIVE Studio uses for its host."""
+        headers = dict(headers)
+        if not has_body:
+            headers.pop('content-type', None)
+        if urllib.parse.urlsplit(url).hostname == 'www.tiktok.com':
+            # The login check goes through Chromium instead of TTNet.
+            return {**headers, 'accept-encoding': 'gzip, deflate, br, zstd', 'accept-language': 'en-US',
+                    'sec-fetch-dest': 'empty', 'sec-fetch-mode': 'no-cors', 'sec-fetch-site': 'none',
+                    'priority': 'u=4, i', 'sec-ch-ua': None, 'sec-ch-ua-mobile': None, 'sec-ch-ua-platform': None}
+        return {**headers, **studio_ttnet_headers(self.client.record.get('device_id'),
+                                                  self._cookie_value('store-country-code-src'))}
+
     def _refresh_region_context(self, *, device_id='', install_id='', account_region=''):
         self._region_lookup_attempted = True
         self._account_region = country_code(account_region) or self._account_region
@@ -715,8 +799,10 @@ class Stream:
 
     def _apply_live_studio_headers(self):
         if self.client.kind == 'mobile':
+            # Neither app sends LIVE Studio's headers; mobile_headers() sets the platform's own.
             for key in list(self.s.headers):
-                if key.lower().startswith(('sec-ch-', 'sec-fetch-')):
+                if key.lower().startswith(('sec-ch-', 'sec-fetch-')) or key.lower() in (
+                        'accept', 'accept-language', 'content-type', 'sdk_aid', 'x-ss-dp'):
                     self.s.headers.pop(key, None)
             self.s.headers.update(self.client.mobile_headers())
             return self.client.record['app_version'], ''
@@ -726,13 +812,6 @@ class Stream:
             {
                 "user-agent": f"Mozilla/{browser_version}",
                 "accept": "application/json, text/plain, */*",
-                "accept-language": "en-US",
-                "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
-                "sec-fetch-dest": "empty",
-                "sec-fetch-mode": "cors",
-                "sec-fetch-site": "cross-site",
-                "sec-fetch-storage-access": "active",
-                "X-SS-DP": "",
                 "sdk_aid": "8311",
                 "sec-ch-ua": STUDIO_SEC_CH_UA,
                 "sec-ch-ua-mobile": "?0",
@@ -769,7 +848,8 @@ class Stream:
             "language": "en",
             "app_language": "en",
             "webcast_language": "en",
-            "priority_region": priority_region,
+            # LIVE Studio leaves the region out until it knows it.
+            **({"priority_region": priority_region} if priority_region else {}),
             "webcast_sdk_version": studio_webcast_sdk_version(version),
             "live_mode": "6",
         }
@@ -824,8 +904,6 @@ class Stream:
         self._apply_live_studio_headers()
         timestamp = get_synced_unix_seconds()
         headers = {
-            "pragma": "no-cache",
-            "cache-control": "no-cache",
             **_build_signature_headers(
                 timestamp,
                 params.get("aid", "8311"),
@@ -846,8 +924,6 @@ class Stream:
         timestamp = get_synced_unix_seconds()
         headers = {
             "content-type": "application/json",
-            "pragma": "no-cache",
-            "cache-control": "no-cache",
             "x-ss-stub": x_ss_stub,
             **_build_signature_headers(
                 timestamp,
@@ -868,20 +944,28 @@ class Stream:
             **({"allow_redirects": False} if not retry else {}),
         )
 
-    def _cookie_account_info(self, priority_region=""):
+    def _cookie_account_info(self, priority_region="", *, device_id=None, install_id=None):
         """Resolve the current cookie account, never a cached GUI account ID."""
+        device_id = str((self.client.record.get('device_id') if device_id is None else device_id) or "")
+        install_id = str((self.client.record.get('install_id') if install_id is None else install_id) or "")
+        params = self._studio_params(device_id=device_id, install_id=install_id, priority_region=priority_region)
         if self.client.kind == 'pc':
+            try:
+                payload = self._signed_post_form(
+                    STUDIO_LOGIN_CHECK_URL, params=params, priority_region=priority_region, timeout=20,
+                    data={'aid': '8311', 'language': 'en', 'need_group_app_id': '1'},
+                    extra_headers={'referer': 'https://www.tiktok.com/ucenter_web/live_studio/login'})
+                return _validated_account_data(payload)
+            except Exception as exc:
+                if not self._is_retryable_request_error(exc):
+                    raise
+            # www.tiktok.com is unreachable from here: ask an API host instead.
+            device_id = device_id or '0'
             params = _apply_passport_sdk_signature({
-                'device_id': str(self.client.record.get('device_id') or '0'),
-                'aid': self.client.aid, 'account_sdk_source': 'web',
-                'sdk_version': PASSPORT_WEB_SDK_VERSION,
-                'verifyFp': 'verify_' + str(self.client.record.get('device_id') or '0'),
+                'device_id': device_id, 'aid': self.client.aid, 'account_sdk_source': 'web',
+                'sdk_version': PASSPORT_WEB_SDK_VERSION, 'verifyFp': 'verify_' + device_id,
                 'webcast_sdk_version': studio_webcast_sdk_version(self.getLiveStudioLatestVersion()),
             })
-        else:
-            params = self._studio_params(device_id=self.client.record.get('device_id', ''),
-                                         install_id=self.client.record.get('install_id', ''),
-                                         priority_region=priority_region)
         payload = self._signed_get_json(
             build_endpoint('api.tiktokv.com', 'passport/account/info/v2/', self.s),
             params=params, priority_region=priority_region, timeout=20)
@@ -937,15 +1021,14 @@ class Stream:
             raise RuntimeError('TikTok did not confirm the campaign view event.')
         return response
 
-    def _signed_post_form(self, url, *, params, data, priority_region="", timeout=20, retry=True):
+    def _signed_post_form(self, url, *, params, data, priority_region="", timeout=20, retry=True,
+                          extra_headers=None):
         self._apply_live_studio_headers()
         body = _encode_form_body(data)
         x_ss_stub = _make_x_ss_stub(body)
         timestamp = get_synced_unix_seconds()
         headers = {
             "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
-            "pragma": "no-cache",
-            "cache-control": "no-cache",
             "x-ss-stub": x_ss_stub,
             **_build_signature_headers(
                 timestamp,
@@ -955,6 +1038,7 @@ class Stream:
             ),
         }
         headers.update(self._store_region_headers())
+        headers.update(extra_headers or {})
         request = self._request_json_with_webcast_fallback if retry else self._request_json
         return request(
             "POST",
@@ -965,6 +1049,392 @@ class Stream:
             timeout=timeout,
             **({"allow_redirects": False} if not retry else {}),
         )
+
+    def _is_android(self):
+        return self.client.kind == 'mobile' and mobile_platform(self.client.record) == 'android'
+
+    def _activate_android(self):
+        """Activate the Android installation as TikTok 48.2.4 does at each start (app_alert_check).
+
+        Once a run per device, again after 15 minutes at the earliest, like the app's AppLog. It
+        waits for the device's security-SDK state so it reports the same boot time and SIM. A
+        failure is only logged: the installation's IDs are already issued.
+        """
+        record = self.client.record
+        device_id = str(record.get('device_id') or '')
+        if not device_id or not record.get('install_id'):
+            return
+        from Libs import sdk_session
+        from Libs.mobile_device_gen import build_mobile_activation
+        state = sdk_session.device_state(device_id)
+        if not state:
+            return
+        with _ANDROID_ACTIVATION_LOCK:
+            entry = _ANDROID_ACTIVATIONS.setdefault(device_id, {'at': None, 'done': False})
+            if entry['at'] is not None and time.monotonic() - entry['at'] < 15 * 60:
+                return
+            entry['at'] = time.monotonic()
+            first = not entry['done']
+        try:
+            url, params = build_mobile_activation(record, state)
+            # AppLog's own request tag: n=1 until the app's first successful activation.
+            url, _, headers = self._android_request('GET', url, params, None, None,
+                                                    {'x-tt-request-tag': f"t=0;n={1 if first else 0}"})
+            response = self.s.request(method='GET', url=url, headers=headers, timeout=12, allow_redirects=False)
+            self._android_response(url, response)
+            if response.status_code == 200 and (response.json() or {}).get('message') == 'success':
+                with _ANDROID_ACTIVATION_LOCK:
+                    entry['done'] = True
+            else:
+                print(f"Android activation was not confirmed (HTTP {response.status_code})")
+        except Exception as exc:
+            print(f"Android activation failed: {type(exc).__name__}")
+
+    def _android_request(self, method, url, params, data, files, caller_headers):
+        """Serialize, sign and order an Android request as TikTok 48.2.4's network stack sends it.
+
+        Returns the final URL, the exact body and the ordered headers.
+        """
+        prepared = self._android_prepare(method, url, params, data, files, caller_headers)
+        signing = prepared['signing']
+        signed = self.client.signature_headers(signing['timestamp'], url=signing['url'], headers=signing['headers'],
+                                               body=signing['body'])
+        return self._android_finish(prepared, signed)
+
+    def _android_finish(self, prepared, signed, refresh=False):
+        """The final URL, wire body and ordered headers of a prepared Android request, with its signatures.
+
+        refresh: rebuild the cookie and passport headers (not covered by the signatures), for a request signed
+        before a beat went out, so it carries what the beat brought back, as a request sent after it does.
+        """
+        signed = {str(key).lower(): value for key, value in (signed or {}).items()}
+        if refresh:
+            jar = getattr(self.s.cookies, 'jar', self.s.cookies)
+            device_id = prepared['values']['device_id']
+            prepared['values'].update(
+                cookie=requests.cookies.get_cookie_header(jar, prepared['request']) or '',
+                passport=passport_token.request_headers(device_id, self._cookie_value('sessionid'), prepared['url'],
+                                                        prepared['signing']['timestamp']))
+        body = prepared['body']
+        if prepared['content_encoding'] == 'gzip' and body:
+            body = _java_gzip(body)
+        return (prepared['url'], body,
+                android_request_headers(**prepared['values'], stub=signed.get('x-ss-stub'), signatures=signed))
+
+    def _android_prepare(self, method, url, params, data, files, caller_headers):
+        """An Android request serialized as TTNet sends it, ready to sign (see _android_finish)."""
+        caller = requests.structures.CaseInsensitiveDict(caller_headers)
+        # Not sent by the Android app (webcast-ntp-t0 is LIVE Studio's), or set below.
+        for key in ('webcast-ntp-t0', 'x-argus', 'x-gorgon', 'x-khronos', 'x-ladon', 'x-ss-stub', 'user-agent',
+                    'accept', 'accept-language', 'accept-encoding', 'sdk_aid', 'x-ss-dp', 'cookie', 'x-tt-trace-id'):
+            caller.pop(key, None)
+        content_type = caller.pop('content-type', None)
+        # TTNet's body compression: the stub and signatures cover the JSON, the wire carries it gzipped.
+        content_encoding = caller.pop('x-bd-content-encoding', None)
+        lead = DSIGN_HEADER_LEAD if urllib.parse.urlsplit(url).path == passport_token.DSIGN_PATH else None
+        store_region = caller.pop('x-tt-store-region', '')
+        store_region_src = caller.pop('x-tt-store-region-src', '') or (
+            self._cookie_value('store-country-code-src') if store_region else '')
+        prepared = requests.Request(method, url, data=data, files=files,
+                                    headers={'content-type': content_type} if content_type else {}).prepare()
+        body = prepared.body
+        if isinstance(body, str):
+            body = body.encode('utf-8')
+        elif body is not None and not isinstance(body, bytes):
+            raise TypeError('Mobile signing requires serialized request bytes')
+        # TTNet sends a Content-Type only with a body.
+        content_type = (prepared.headers.get('content-type') or content_type) if body or method == 'POST' else None
+        query = android_query(params or {})
+        if query:
+            url = url + ('&' if '?' in url else '?') + query
+        prepared.url = url
+        jar = getattr(self.s.cookies, 'jar', self.s.cookies)
+        device_id = self.client.record.get('device_id', '')
+        values = dict(aid=self.client.aid, device_id=device_id,
+                      user_agent=self.client.android_user_agent(),
+                      cookie=requests.cookies.get_cookie_header(jar, prepared) or '',
+                      content_type=content_type, extra=dict(caller), store_region=store_region,
+                      store_region_src=store_region_src, ticket_ms=int(time.time() * 1000),
+                      passport=passport_token.request_headers(device_id, self._cookie_value('sessionid'), url,
+                                                              get_synced_unix_seconds()),
+                      content_encoding=content_encoding, lead=lead)
+        return {'url': url, 'body': body, 'values': values, 'content_encoding': content_encoding, 'request': prepared,
+                'signing': {'timestamp': get_synced_unix_seconds(), 'url': url,
+                            'headers': android_request_headers(**values), 'body': body}}
+
+    def _mobile_response(self, url, response):
+        """Keep the passport token a mobile response carries, as the app's token SDK does."""
+        try:
+            passport_token.observe(self.client.record.get('device_id', ''), self._cookie_value('sessionid'), url,
+                                   response.headers, ios=not self._is_android())
+        except Exception as exc:
+            print(f"Passport token not kept: {type(exc).__name__}")
+
+    _android_response = _mobile_response
+
+    def _sign_with_beat(self, beat, prepared):
+        """A prepared request's signatures, and a due beat's in the same signing call (then sent first).
+
+        Returns (signatures, refresh): refresh is set when a beat went out, so the request is finished with the
+        token it brought back.
+        """
+        signing = prepared['signing']
+        if beat:
+            # One signing call for both: the beat costs the user no extra API request.
+            signed_beat, signed = self.client.signature_headers_batch([beat['prepared']['signing'], signing])
+            self._send_beat(beat, signed_beat)
+            return signed, True
+        return self.client.signature_headers(signing['timestamp'], url=signing['url'], headers=signing['headers'],
+                                             body=signing['body']), False
+
+    def _ios_prepare(self, method, url, params, data, files, caller_headers):
+        """An iOS request serialized as TTNet sends it, ready to sign (see _ios_finish)."""
+        headers = requests.structures.CaseInsensitiveDict({**dict(self.s.headers), **dict(caller_headers or {})})
+        # Signatures and stubs of earlier requests, and what the app's SDKs add per request.
+        # The store region too: iOS's TTNet core learns it from responses for a configured domain list (open).
+        for key in ('x-argus', 'x-gorgon', 'x-khronos', 'x-ladon', 'x-ss-stub', 'x-tt-trace-id', 'webcast-ntp-t0',
+                    'cookie', 'x-tt-store-region', 'x-tt-store-region-src'):
+            headers.pop(key, None)
+        if params:
+            url = url + ('&' if '?' in url else '?') + ios_query(params)   # values raw, as the app appends them
+        request = requests.Request(method, url, data=data, files=files, headers=dict(headers)).prepare()
+        body = request.body
+        if isinstance(body, str):
+            body = body.encode('utf-8')
+        elif body is not None and not isinstance(body, bytes):
+            raise TypeError('Mobile signing requires serialized request bytes')
+        if not body and method != 'POST':
+            request.headers.pop('Content-Type', None)
+        prepared = {'url': request.url, 'body': body, 'request': request, 'headers': dict(request.headers)}
+        self._ios_sdk_headers(prepared, get_synced_unix_seconds())
+        prepared['signing'] = {'timestamp': prepared['timestamp'], 'url': request.url,
+                               'headers': prepared['wire'], 'body': body}
+        return prepared
+
+    def _ios_sdk_headers(self, prepared, timestamp):
+        """The request's headers with the cookie and the iOS SDKs' token, ticket-guard and device-guard headers."""
+        jar = getattr(self.s.cookies, 'jar', self.s.cookies)
+        device_id = str(self.client.record.get('device_id') or '')
+        wire = dict(prepared['headers'])
+        cookie = requests.cookies.get_cookie_header(jar, prepared['request'])
+        if cookie:
+            wire['Cookie'] = cookie
+        if device_id:
+            for name, value in passport_token.ios_request_headers(device_id, self._cookie_value('sessionid'),
+                                                                  prepared['url'], timestamp):
+                wire[name] = value
+        prepared.update(wire=wire, timestamp=timestamp)
+
+    def _ios_finish(self, prepared, signed, refresh=False):
+        """The final URL, body and headers of a prepared iOS request with its signatures; TTNet's core then adds
+        x-tt-trace-id."""
+        if refresh:
+            self._ios_sdk_headers(prepared, prepared['timestamp'])
+        headers = dict(prepared['wire'])
+        headers.update({str(key).lower(): value for key, value in (signed or {}).items() if value})
+        trace = ttnet_trace_id(self.client.record.get('device_id', ''), self.client.aid)
+        if trace:
+            headers['x-tt-trace-id'] = trace
+        return prepared['url'], prepared['body'], headers
+
+    def _activate_ios(self):
+        """What TikTok iOS sends at each launch, once a run per device: TTInstall's device_register (sent every
+        launch while register_device_limit_enable is off, its default), the device guard's sign-up after it (as
+        after every registration), and the activation (GET app_alert_check, TTInstall's own query)."""
+        record = self.client.record
+        device_id = str(record.get('device_id') or '')
+        if not device_id or not record.get('install_id') or not passport_token.signups_enabled:
+            return
+        with _ANDROID_ACTIVATION_LOCK:
+            if device_id in _IOS_LAUNCHED:
+                return
+            _IOS_LAUNCHED.add(device_id)
+        from Libs.ios_device_gen import ios_activation_query, register_ios_device_identifiers
+        self._in_device_signup = True
+        try:
+            try:
+                registered = register_ios_device_identifiers(self.s, device_profile=record, return_profile=True)
+                if str(registered.get('device_id')) != device_id:
+                    print('iOS registration returned another device ID; keeping the saved one')
+                else:
+                    # TTInstall keeps the IDs the server returns (a new install ID after a channel change, say).
+                    if str(registered.get('install_id') or '') and str(registered['install_id']) != str(record['install_id']):
+                        record['install_id'] = str(registered['install_id'])
+                        passport_token.set_ios_install_id(device_id, record['install_id'])
+                    record['registration'] = registered.get('registration', record.get('registration', {}))
+                    self._in_device_signup = False
+                    self._ios_device_guard_signup(force=True)   # TTInstall signs up after each registration
+                    self._in_device_signup = True
+            except Exception as exc:
+                print(f"iOS registration failed: {type(exc).__name__}")
+            version, channel = str(record.get('app_version', '46.5.0')), 'App Store'
+            activated = passport_token.ios_activated(device_id, version, channel)
+            url = 'https://log-va.tiktokv.com/service/2/app_alert_check/?' + ios_activation_query(record, activated=activated)
+            prepared = self._ios_prepare('GET', url, None, None, None, {'x-tt-request-tag': 't=0;n=0'})
+            signed, _ = self._sign_with_beat(None, prepared)
+            url, _, headers = self._ios_finish(prepared, signed)
+            response = self.s.request(method='GET', url=url, headers=headers, timeout=12, allow_redirects=False)
+            self._mobile_response(url, response)
+            payload = response.json() if response.status_code == 200 else None
+            if isinstance(payload, dict) and payload.get('message') == 'success':
+                passport_token.set_ios_activated(device_id, version, channel,
+                                                 bool((payload.get('data') or {}).get('is_activated')))
+            else:
+                print(f"iOS activation was not confirmed (HTTP {response.status_code})")
+        except Exception as exc:
+            print(f"iOS activation failed: {type(exc).__name__}")
+        finally:
+            self._in_device_signup = False
+
+    def _ios_device_guard_signup(self, scene='normal', from_error=None, force=False):
+        """TTInstall's device guard sign-up (POST /service/2/dsign/, encrypted body), for a device with no device
+        token. The token comes back in the tt-device-guard-server-data response header."""
+        record = self.client.record
+        device_id = str(record.get('device_id') or '')
+        if not device_id or not record.get('install_id') or not passport_token.dsign_due(device_id, force=force):
+            return
+        from Libs.ios_device_gen import ios_dsign_request
+        try:
+            values = passport_token.ios_device_values(device_id, (record.get('fingerprint') or {}).get('model'))
+            request = ios_dsign_request(record, values, scene=scene, from_error=from_error)
+            host = resolve_host('log-va.tiktokv.com', self.s) or 'log-va.tiktokv.com'
+            # The manager puts tt_data and from into the URL itself; TTNet appends its common parameters after.
+            url = f'https://{host}{passport_token.DSIGN_PATH}?' + urllib.parse.urlencode(request['params'])
+            params, _ = self._mobile_request_params(url, {})
+            headers = {**request['headers'], 'tt-device-guard-iteration-version': '1',
+                       'tt-ticket-guard-public-key': passport_token.public_key(device_id)}
+            prepared = self._ios_prepare('POST', url, params, request['body'], None, headers)
+            signed, _ = self._sign_with_beat(None, prepared)
+            url, body, headers = self._ios_finish(prepared, signed)
+            response = self.s.request(method='POST', url=url, data=body, headers=headers, timeout=15,
+                                      allow_redirects=False)
+            self._mobile_response(url, response)
+            issued = device_guard_server_data(response.headers.get('tt-device-guard-server-data'))
+            if issued:
+                passport_token.store_device_token(device_id, issued['device_token'], issued['dtoken_sign'])
+            else:
+                print('Device-guard sign-up was not confirmed')
+        except Exception as exc:
+            print(f"Device-guard sign-up failed: {type(exc).__name__}")
+
+    def _device_guard_signup(self):
+        """The app's device-guard sign-up (POST /service/2/dsign/), once per device, before its passport requests."""
+        record = self.client.record
+        device_id = str(record.get('device_id') or '')
+        if not device_id or not record.get('install_id') or not passport_token.dsign_due(device_id):
+            return
+        from Libs import sdk_session
+        try:
+            body = sdk_session.dsign_body(record).encode('utf-8')
+            host = resolve_host('log-va.tiktokv.com', self.s) or 'log-va.tiktokv.com'
+            self._in_device_signup = True
+            try:
+                payload = self._request_json(
+                    'POST', f'https://{host}{passport_token.DSIGN_PATH}',
+                    params={'from': 'normal', 'from_error': 'normal'}, data=body, timeout=15,
+                    headers={'content-type': 'application/json; charset=utf-8',
+                             'x-tt-request-tag': 'n=1;nr=011;bg=0;rs=112;t=0;s=-1;p=0',
+                             'tt-ticket-guard-public-key': passport_token.public_key(device_id),
+                             'tt-device-guard-iteration-version': '1', 'x-bd-content-encoding': 'gzip'})
+            finally:
+                self._in_device_signup = False
+            issued = None
+            if isinstance(payload, dict) and payload.get('message') == 'success':
+                issued = device_guard_server_data(payload.get('tt-device-guard-server-data'))
+            if issued:
+                passport_token.store_device_token(device_id, issued['device_token'], issued['dtoken_sign'])
+            else:
+                print('Device-guard sign-up was not confirmed')
+        except Exception as exc:
+            print(f"Device-guard sign-up failed: {type(exc).__name__}")
+
+    def _mobile_request_params(self, url, params):
+        """A mobile request's query: the profile's common parameters with the request's own."""
+        if not self._is_android():
+            # iOS: its common parameters (the LIVE SDK's set on /webcast/), then the request's own, without the
+            # desktop or Android ones callers carry.
+            common = ios_common_params(self.client.record, device_id=self.client.record.get('device_id', ''),
+                                       install_id=self.client.record.get('install_id', ''), region=self._ios_region(),
+                                       webcast=urllib.parse.urlsplit(url).path.startswith('/webcast/'))
+            own = {key: value for key, value in (params or {}).items()
+                   if key not in common and key not in IOS_FOREIGN_PARAMS}
+            return {**common, **own}, common
+        common = self.client.mobile_params(device_id=self.client.record.get('device_id', ''),
+                                           install_id=self.client.record.get('install_id', ''))
+        params = {**common, **(params or {})}
+        # Version metadata must remain tied to the selected mobile profile,
+        # including callers carrying old PC/build-code query values.
+        for key in ('version_name', 'version_code', 'manifest_version_code', 'update_version_code'):
+            if key in common:
+                params[key] = common[key]
+            else:
+                params.pop(key, None)
+        path = urllib.parse.urlsplit(url).path
+        params.pop('webcast_sdk_version', None)
+        if path.startswith('/webcast/') and 'webcast_sdk_version' in common:
+            params['webcast_sdk_version'] = common['webcast_sdk_version']
+        elif common['device_platform'] == 'android':
+            for key in ANDROID_WEBCAST_ONLY_PARAMS:
+                params.pop(key, None)
+        params.update(aid=self.client.aid, device_id=self.client.record.get('device_id', ''),
+                      iid=self.client.record.get('install_id', ''), device_platform=common['device_platform'])
+        for key in ('install_id', 'live_studio', 'multi_stream_scene', 'multi_stream_source'):
+            params.pop(key, None)
+        if path.endswith('/webcast/room/create/') and str(params.get('live_mode')) == '6':
+            params = dual_create_params(params)
+        if common['device_platform'] in ('iphone', 'ipad'):
+            params.update(channel=common['channel'], app_name=common['app_name'])
+            for key in ('ttnet_version', 'cronet_version', 'android_id', 'clientudid',
+                        'device_brand', 'device_type', 'os_api', 'os_version', 'resolution', 'dpi', 'ac', 'cdid', 'live_mode'):
+                params.pop(key, None)
+            if common.get('os_version'):
+                params['os_version'] = common['os_version']
+        return params, common
+
+    def _ios_tnc_headers(self):
+        """The iOS TNC request's headers: TTNet's User-Agent and AWENetworkSetUp's TNC headers (x-tt-token when one
+        is held, sdk-version 2)."""
+        headers = {'user-agent': ios_user_agent(self.client.record)}
+        held = passport_token.token(str(self.client.record.get('device_id') or ''), self._cookie_value('sessionid'))
+        if held:
+            headers['x-tt-token'] = held
+        headers['sdk-version'] = '2'
+        return headers
+
+    def _ios_region(self):
+        """The account's region as the iOS app holds it (op_region, account_region, residence, current_region)."""
+        return country_code(self._account_region) or country_code(self._cookie_value('store-country-code'))
+
+    def _due_beat(self):
+        """The app's token beat when one is due (start of a run, then every 10 minutes while requests go out),
+        prepared to be signed together with the request it goes out before: it costs no extra signing call."""
+        device_id = str(self.client.record.get('device_id') or '')
+        sessionid = self._cookie_value('sessionid')
+        android = self._is_android()
+        query = passport_token.beat_due(device_id, sessionid, ios=not android) if device_id else None
+        if not query:
+            return None
+        try:
+            host = resolve_host(passport_token.BEAT_HOST, self.s) or passport_token.BEAT_HOST
+            url = f'https://{host}{passport_token.BEAT_PATH}'
+            params, _ = self._mobile_request_params(url, query)
+            prepared = (self._android_prepare('GET', url, android_param_order(params), None, None, {}) if android
+                        else self._ios_prepare('GET', url, params, None, None, {}))
+            return {'device_id': device_id, 'sessionid': sessionid, 'prepared': prepared}
+        except Exception as exc:
+            print(f"Token beat failed: {type(exc).__name__}")
+            return None
+
+    def _send_beat(self, beat, signed):
+        try:
+            finish = self._android_finish if self._is_android() else self._ios_finish
+            url, _, headers = finish(beat['prepared'], signed)
+            response = self.s.request(method='GET', url=url, headers=headers, timeout=12, allow_redirects=False)
+            self._mobile_response(url, response)
+            payload = response.json() if response.status_code == 200 else None
+            passport_token.beat_done(beat['device_id'], beat['sessionid'], payload)
+        except Exception as exc:
+            print(f"Token beat failed: {type(exc).__name__}")
 
     def _request_json(
         self,
@@ -986,57 +1456,34 @@ class Stream:
         t0_ms = attach_webcast_ntp_t0(request_headers)
 
         mobile = self.client.kind == 'mobile'
+        if mobile and not self._is_android() and not getattr(self, '_in_device_signup', False):
+            self._activate_ios()   # first: its registration can issue a new install ID
         if mobile:
-            common = self.client.mobile_params(device_id=self.client.record.get('device_id', ''),
-                                               install_id=self.client.record.get('install_id', ''))
-            params = {**common, **(params or {})}
-            # Version metadata must remain tied to the selected mobile profile,
-            # including callers carrying old PC/build-code query values.
-            for key in ('version_name', 'version_code', 'manifest_version_code', 'update_version_code'):
-                if key in common:
-                    params[key] = common[key]
-                else:
-                    params.pop(key, None)
-            path = urllib.parse.urlsplit(url).path
-            params.pop('webcast_sdk_version', None)
-            if path.startswith('/webcast/') and 'webcast_sdk_version' in common:
-                params['webcast_sdk_version'] = common['webcast_sdk_version']
-            params.update(aid=self.client.aid, device_id=self.client.record.get('device_id', ''),
-                          iid=self.client.record.get('install_id', ''), device_platform=common['device_platform'])
-            for key in ('install_id', 'live_studio', 'multi_stream_scene', 'multi_stream_source'):
-                params.pop(key, None)
-            if path.endswith('/webcast/room/create/') and str(params.get('live_mode')) == '6':
-                params = dual_create_params(params)
-            if common['device_platform'] in ('iphone', 'ipad'):
-                params.update(channel=common['channel'], app_name=common['app_name'])
-                for key in ('ttnet_version', 'cronet_version', 'android_id', 'clientudid',
-                            'device_brand', 'device_type', 'os_api', 'os_version', 'resolution', 'dpi', 'ac', 'cdid', 'live_mode'):
-                    params.pop(key, None)
-                if common.get('os_version'):
-                    params['os_version'] = common['os_version']
+            params, common = self._mobile_request_params(url, params)
             self._apply_live_studio_headers()
-            request_headers = dict(requests.structures.CaseInsensitiveDict(
-                {**dict(self.s.headers), **request_headers}))
-            # Strip any signatures/stubs from earlier requests before serializing.
-            for key in list(request_headers):
-                if key.lower() in ('x-argus', 'x-gorgon', 'x-khronos', 'x-ladon', 'x-ss-stub'):
-                    request_headers.pop(key)
-            prepared = requests.Request(method, url, params=params, data=data, files=files,
-                                        headers=request_headers).prepare()
-            jar = getattr(self.s.cookies, 'jar', self.s.cookies)
-            cookie = requests.cookies.get_cookie_header(jar, prepared)
-            if cookie and 'Cookie' not in prepared.headers:
-                prepared.headers['Cookie'] = cookie
-            exact_body = prepared.body
-            if isinstance(exact_body, str):
-                exact_body = exact_body.encode('utf-8')
-            elif exact_body is not None and not isinstance(exact_body, bytes):
-                raise TypeError('Mobile signing requires serialized request bytes')
-            prepared.headers.update(self.client.signature_headers(
-                get_synced_unix_seconds(), url=prepared.url,
-                headers=dict(prepared.headers), body=exact_body))
-            url, params, data, files = prepared.url, None, exact_body, None
-            request_headers = dict(prepared.headers)
+        if mobile and common['device_platform'] == 'android':
+            self._activate_android()
+            beat = None
+            if not getattr(self, '_in_device_signup', False):
+                self._device_guard_signup()
+                beat = self._due_beat()
+            prepared = self._android_prepare(method, url, android_param_order(params), data, files, request_headers)
+            signed, refresh = self._sign_with_beat(beat, prepared)
+            url, data, request_headers = self._android_finish(prepared, signed, refresh=refresh)
+            params, files = None, None
+        elif mobile:   # iOS
+            beat = None
+            if not getattr(self, '_in_device_signup', False):
+                self._ios_device_guard_signup()
+                beat = self._due_beat()
+            prepared = self._ios_prepare(method, url, params, data, files, request_headers)
+            signed, refresh = self._sign_with_beat(beat, prepared)
+            url, data, request_headers = self._ios_finish(prepared, signed, refresh=refresh)
+            params, files = None, None
+        else:
+            request_headers = self._studio_transport_headers(url, request_headers, data is not None or files)
+            if params:
+                url, params = f"{url}?{axios_query(params)}", None
 
         deadline = getattr(self, 'account_info_deadline', None)
         if deadline is not None:
@@ -1060,6 +1507,8 @@ class Stream:
         if cancel is not None and cancel.is_set():
             raise TimeoutError('Account refresh was superseded.')
         update_ntp_from_response(t0_ms, response)
+        if mobile:
+            self._mobile_response(url, response)
         _audit_webcast_request(method, url, params, request_headers, response.status_code)
         try:
             self.save_cookies()
@@ -1077,6 +1526,16 @@ class Stream:
                 action=f"{method} {url}",
             )
 
+        protobuf = any(str(name).lower() == 'response-format' and str(value).lower() == 'protobuf'
+                       for name, value in (request_headers or {}).items())
+        if protobuf and not (response.content or b'').lstrip().startswith(b'{'):
+            # The iOS LIVE SDK asks for protobuf (HTSLiveApi p_requestPBWith:); a path the server has on its
+            # live_disable_pb_list answers JSON instead.
+            try:
+                return decode_protobuf_status_response(response.content)
+            except ValueError as exc:
+                raise WebcastError(f"Invalid protobuf reply from {urllib.parse.urlsplit(url).netloc}: {exc}",
+                                   status_code=response.status_code, payload=None, action=f"{method} {url}") from exc
         try:
             return response.json()
         except ValueError as exc:
@@ -1218,13 +1677,15 @@ class Stream:
             "close_room_when_close_stream": str(close_room_when_close_stream).lower(),
             "hashtag_id": str(hashtag_id),
             "game_tag_id": str(game_tag_id),
-            "game_bitrate_type": "high",
             "screenshot_cover_status": "1",
             "multi_stream_scene": "1" if multi_stream_scene else "0",
             "multi_stream_source": str(multi_stream_source),
             "is_group_live_session": "false",
             "rtc_net_enabled": "false",
         }
+        data["visible_scope_type"] = "0"  # everyone
+        if str(game_tag_id or "0") != "0":
+            data["game_bitrate_type"] = "high"  # LIVE Studio names a bitrate class only for a game
         data.update(live_settings.room_fields('pc'))
 
         if self.client.kind == 'mobile':
@@ -1250,12 +1711,18 @@ class Stream:
 
         if mobile_dual:
             params = dual_create_params(params)
+        go_live_session_id = ''
+        if self._is_android():
+            # The app makes its go-live session ID at create and sends it with every anchor ping.
+            go_live_session_id = new_go_live_session_id()
+            data = java_hashmap_order({**data, 'go_live_session_id': go_live_session_id})
 
         timestamp = get_synced_unix_seconds()
         body_encoded = _encode_form_body(data)
         x_ss_stub = _make_x_ss_stub(body_encoded)
 
         request_headers = {
+            "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
             "x-ss-stub": x_ss_stub,
             **_build_signature_headers(
                 timestamp,
@@ -1295,6 +1762,7 @@ class Stream:
                     message += ' The new room was ended before either proxy started.'
                 raise RuntimeError(message)
             self.multiStreamId = secondary_stream_id(room)
+            _remember_go_live_session(self.roomId, go_live_session_id)
             self._check_created_live_settings(room, live_settings, previous_room_id,
                 device_id=device_id, install_id=install_id, priority_region=priority_region)
             self.live_webcast_url = self._webcast_dns_fallback_url or base_url
@@ -1303,6 +1771,7 @@ class Stream:
         try:
             if not self._apply_room_info(streamInfo["data"], require_stream_url=True):
                 raise KeyError("stream_url")
+            _remember_go_live_session(self.roomId, go_live_session_id)
             self._check_created_live_settings(streamInfo['data'], live_settings, previous_room_id,
                 device_id=device_id, install_id=install_id, priority_region=priority_region)
             self.live_webcast_url = self._webcast_dns_fallback_url or base_url
@@ -1458,15 +1927,30 @@ class Stream:
             "room_id": room_id,
             "stream_id": stream_id,
         }
+        android = self._is_android()
+        ios = self.client.kind == 'mobile' and not android
         body_encoded = _encode_form_body(data)
         x_ss_stub = _make_x_ss_stub(body_encoded)
         streamInfo = None
         for _ in range(max(1, int(repeat))):
+            if android:
+                # TikTok 48.3.3's own ping form, with its go-live session and a fresh request time.
+                body_encoded = _encode_form_body(anchor_ping_form(
+                    room_id=room_id, stream_id=stream_id, status=status, go_live_session_id=_go_live_session(room_id)))
+                x_ss_stub = _make_x_ss_stub(body_encoded)
+            elif ios:
+                # TikTok iOS 46.5.0's ping (IESLiveMTRecordStateApi): request_time_ms, status, room_id, stream_id
+                # and, ending, reason_no 1 (the close button); a screen-share LIVE has no frame_rate/bit_rate.
+                fields = {'request_time_ms': format(time.time() * 1000, '.16g'), 'status': str(status),
+                          'room_id': room_id, 'stream_id': stream_id}
+                if int(status) == ANCHOR_STATUS_FINISH:
+                    fields['reason_no'] = '1'
+                body_encoded = ios_status_form(fields)
+                x_ss_stub = _make_x_ss_stub(body_encoded)
             request_headers = {
                 "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
-                "pragma": "no-cache",
-                "cache-control": "no-cache",
                 "x-ss-stub": x_ss_stub,
+                **({'response-format': 'protobuf'} if ios else {}),
                 **_build_signature_headers(
                     get_synced_unix_seconds(),
                     params["aid"],
@@ -1507,7 +1991,54 @@ class Stream:
                     timeout=PING_ANCHOR_TIMEOUT_SECONDS,
                 )
 
+        if (android or ios) and status == ANCHOR_STATUS_LIVING and room_id not in _STREAM_STATUS_STARTED:
+            # The app reports the push as started (stream_status 1) after its first ping.
+            _STREAM_STATUS_STARTED.add(room_id)
+            self._send_stream_status(1, room_id=room_id, stream_id=stream_id, device_id=device_id,
+                                     install_id=install_id, priority_region=priority_region)
         return streamInfo
+
+    def _send_stream_status(self, status, *, room_id, stream_id, device_id="", install_id="", priority_region=""):
+        """/webcast/room/stream_status/ (1 = pushing, 3 = ended): a GET from the Android app, a POST form from iOS."""
+        params = self._studio_params(device_id=device_id, install_id=install_id, priority_region=priority_region)
+        if not self._is_android():
+            # GBLStreamStateApi sendHTTPState: room_id, status, stream_id, timestamp (ms); protobuf reply.
+            body = ios_status_form({'room_id': str(room_id), 'status': str(status), 'stream_id': str(stream_id),
+                                    'timestamp': str(int(time.time() * 1000))})
+            try:
+                self._request_json_with_webcast_fallback(
+                    "POST", self.getServerUrl() + "webcast/room/stream_status/", params=params, data=body,
+                    headers={"content-type": "application/x-www-form-urlencoded; charset=UTF-8",
+                             "response-format": "protobuf"}, timeout=10)
+            except Exception as exc:
+                print(f"Stream status report failed: {type(exc).__name__}")
+            return
+        params.update(room_id=str(room_id), status=str(status), stream_id=str(stream_id),
+                      timestamp=str(int(time.time() * 1000)))
+        try:
+            self._signed_get_json(self.getServerUrl() + "webcast/room/stream_status/", params=params,
+                                  priority_region=priority_region, timeout=10)
+        except Exception as exc:
+            print(f"Stream status report failed: {type(exc).__name__}")
+
+    def sendRoomUplink(self, *, seq_id, service, method, payload, msg_id, request_time_ms,
+                       device_id="", install_id="", priority_region=""):
+        """POST /webcast/room/uplink/: the Android app's fallback for room-socket messages while
+        its socket is down (LiveWebSocketApi.fallbackSendMessage), in its Retrofit field order."""
+        params = self._studio_params(device_id=device_id, install_id=install_id, priority_region=priority_region)
+        fields = (("seq_id", str(seq_id)), ("service", str(service)), ("method", str(method)),
+                  ("payload_encoding", "pb_base64"), ("payload", base64.b64encode(payload).decode("ascii")),
+                  ("header_msg_id", str(msg_id)), ("request_time_ms", str(request_time_ms)), ("trace_enable", "0"))
+        # TTNet's Retrofit form (FormUrlEncodedTypedOutput) uses Java's URLEncoder: letters, digits and
+        # ".-*_" stay, a space becomes "+", everything else is percent-encoded.
+        body = "&".join(f"{key}={urllib.parse.quote_plus(value, safe='*').replace('~', '%7E')}"
+                        for key, value in fields).encode()
+        payload_json = self._request_json_with_webcast_fallback(
+            "POST", self.getServerUrl() + "webcast/room/uplink/", params=params, data=body,
+            headers={"content-type": "application/x-www-form-urlencoded; charset=UTF-8", **self._store_region_headers()},
+            timeout=PING_ANCHOR_TIMEOUT_SECONDS)
+        _raise_for_webcast_error(payload_json, "LIVE status uplink")
+        return payload_json
 
     def anchorHeartbeat(self, status, device_id="", install_id="", priority_region="", room_id="", stream_id="", action="Anchor heartbeat"):
         streamInfo = self._pingAnchorStatus(
@@ -1607,10 +2138,13 @@ class Stream:
         # 403 for it even when the finish ping works, so do not block End Live
         # on this call.
         try:
+            if self.client.kind == 'mobile' and not self._is_android():
+                raise RuntimeError('TikTok iOS sends no anchor_pre_finish')
             self._signed_get_json(
                 base_url + "webcast/room/anchor_pre_finish/",
                 params={**params, "room_id": room_id},
                 priority_region=priority_region,
+                extra_headers={"accept": "application/json"},
             )
         except Exception:
             pass
@@ -1622,10 +2156,13 @@ class Stream:
             priority_region=priority_region,
             room_id=room_id,
             stream_id=stream_id,
-            repeat=2,
+            repeat=1,   # one finish ping, as both apps send it
         )
 
         _raise_for_webcast_error(streamInfo, "End stream")
+        if self.client.kind == 'mobile':
+            self._send_stream_status(3, room_id=room_id, stream_id=stream_id, device_id=device_id,
+                                     install_id=install_id, priority_region=priority_region)
 
         return True
 
@@ -2165,43 +2702,8 @@ class Stream:
         if self.client.kind == 'mobile':
             return self._get_mobile_account_info(device_id, install_id, priority_region, last_time_hashtag_id)
         base_url = self.getServerUrl()
-        version = self.getLiveStudioLatestVersion()
-        browser_version = build_live_studio_browser_version(version)
-        self.s.headers.update(
-            {
-                "user-agent": f"Mozilla/{browser_version}",
-                "accept": "application/json, text/plain, */*",
-                "accept-language": "en-US",
-                "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
-                "sec-fetch-dest": "empty",
-                "sec-fetch-mode": "cors",
-                "sec-fetch-site": "cross-site",
-                "sec-fetch-storage-access": "active",
-                "X-SS-DP": "",
-                "sdk_aid": "8311",
-                "sec-ch-ua": STUDIO_SEC_CH_UA,
-                "sec-ch-ua-mobile": "?0",
-                "sec-ch-ua-platform": '"Windows"',
-            }
-        )
-
-        verify_fp = f"verify_{device_id}" if device_id else "verify_0"
-        account_params = _apply_passport_sdk_signature(
-            {
-                "device_id": str(device_id) if device_id else "0",
-                "aid": "8311",
-                "account_sdk_source": "web",
-                "sdk_version": PASSPORT_WEB_SDK_VERSION,
-                "verifyFp": verify_fp,
-                "webcast_sdk_version": studio_webcast_sdk_version(version),
-            }
-        )
-        account_payload = self._signed_get_json(
-            build_endpoint("api.tiktokv.com", "passport/account/info/v2/", self.s),
-            params=account_params,
-            priority_region=priority_region,
-        )
-        account_data = _validated_account_data(account_payload)
+        self._apply_live_studio_headers()
+        account_data = self._cookie_account_info(priority_region, device_id=device_id, install_id=install_id)
         self._account_region = country_code(account_data.get('region'))
         self._ensure_region_context(device_id=device_id, install_id=install_id, refresh=True)
         common_params = self._studio_params(
@@ -2254,7 +2756,7 @@ class Stream:
         threshold_payload = None
         try:
             threshold_payload = self._signed_get_json(
-                base_url + "webcast/anchor_tool/threshold/check/",
+                base_url + "webcast/anchor_tool/threshold/check",
                 params=dict(common_params),
                 priority_region=priority_region,
             )
@@ -2376,8 +2878,6 @@ class Stream:
                 params=params,
                 x_ss_stub=x_ss_stub,
             ),
-            "pragma": "no-cache",
-            "cache-control": "no-cache",
         }
         request_headers.update(self._store_region_headers())
 
@@ -2574,6 +3074,7 @@ class LiveStudioBrowserLoginClient:
         self.user_agent = f"Mozilla/{self.browser_version}"
         self.device_id = str(device_id).strip() if device_id else "0"
         self.install_id = str(install_id).strip() if install_id else "0"
+        self.fingerprint = device_records(_load_config_file()).get('pc', {}).get('fingerprint', {})
         self.qr_client_secret = ""
         self.qr_domain = ""
         self._passport_domain = ""
@@ -2606,9 +3107,9 @@ class LiveStudioBrowserLoginClient:
             "channel": "studio",
             "version_code": self.version,
             "device_platform": "windows",
-            "timezone_name": "Africa/Tunis",
-            "screen_width": "1920",
-            "screen_height": "1080",
+            "timezone_name": str(self.fingerprint.get('timezone_name', 'Africa/Tunis')),
+            "screen_width": str(self.fingerprint.get('screen_width', '1920')),
+            "screen_height": str(self.fingerprint.get('screen_height', '1080')),
             "browser_language": "en-US",
             "browser_platform": "Win32",
             "browser_name": "Mozilla",
@@ -2631,6 +3132,8 @@ class LiveStudioBrowserLoginClient:
         headers=None,
         include_x_ss_stub=True,
     ):
+        params = urllib.parse.urlencode(params)  # signed and sent as the same text
+        url, aid = f"{url}?{params}", _param_value(params, "aid", "8311")
         body_encoded = _encode_form_body(data)
         x_ss_stub = _make_x_ss_stub(body_encoded) if include_x_ss_stub else None
         timestamp = get_synced_unix_seconds()
@@ -2641,19 +3144,13 @@ class LiveStudioBrowserLoginClient:
         if x_ss_stub:
             request_headers["x-ss-stub"] = x_ss_stub
         request_headers.update(
-            _build_signature_headers(
-                timestamp,
-                params.get("aid", "8311"),
-                params=params,
-                x_ss_stub=x_ss_stub,
-            )
+            _build_signature_headers(timestamp, aid, params=params, x_ss_stub=x_ss_stub)
         )
 
         t0_ms = attach_webcast_ntp_t0(request_headers)
         response = self.session.request(
             method=method,
             url=url,
-            params=params,
             data=body_encoded,
             headers=request_headers,
             timeout=timeout,
@@ -3237,7 +3734,7 @@ class MobileBroadcastOptions(QWidget):
         self.platform_combo = QComboBox()
         for label, value in MOBILE_PLATFORMS:
             self.platform_combo.addItem(label, value)
-        self.platform_combo.setToolTip('不同平台分别保存独立的设备 ID 与本地安装配置。iPhone/iPad 使用原生 iOS 请求与视频帧签名。')
+        self.platform_combo.setToolTip('不同平台分别保存独立的设备 ID 与本地安装配置。iPhone/iPad 使用原生 iOS 46.5.0 请求与视频帧签名（实验性，尚未实播验证）。')
         platform_row.addWidget(self.platform_combo, 1)
         layout.addLayout(platform_row)
         self.platform_combo.currentIndexChanged.connect(self.on_changed)
@@ -3381,6 +3878,8 @@ class StreamKeyGeneratorWindow(AccentWindow):
         self.suppress_donation_reminder = False
         self.anchor_heartbeat_in_flight = False
         self.anchor_heartbeat_error_count = 0
+        self.anchor_socket = None
+        self._anchor_socket_identity = None
         self.anchor_ping_status = ANCHOR_STATUS_DEFAULT
         # Focus tracking for polling throttling (True until first
         # changeEvent says otherwise, so startup behaves like focused).
@@ -3633,7 +4132,7 @@ class StreamKeyGeneratorWindow(AccentWindow):
         self.region_combo = EditableComboBox()
         self.region_combo.addItems(REGIONS)
         self.region_combo.setPlaceholderText('自动（检测地区）')
-        self.region_combo.setToolTip('留空将自动检测当前客户端所在地区；输入两位国家/地区代码可手动覆盖，不会更改账号所属国家或服务器。')
+        self.region_combo.setToolTip('留空将自动检测当前客户端所在地区；输入两位国家/地区代码可手动覆盖（新建安卓设备也会同步采用该国家/地区与 SIM 配置），不会更改账号所属国家或服务器。')
         self.region_combo.setFixedHeight(36)
         allow_horizontal_shrink(self.region_combo)
         input_layout.addWidget(self.region_combo, 5, 1, 1, 2)
@@ -5924,6 +6423,12 @@ class StreamKeyGeneratorWindow(AccentWindow):
         records[self.device_type]['dual_layout_supported'] = self.dual_layout_supported
         if self.device_type == 'mobile':
             records['mobile'] = mobile_record_defaults(records['mobile'])
+            latest = (passport_token.ios_install_id(records['mobile'].get('device_id', ''))
+                      if mobile_platform(records['mobile']) != 'android' else '')
+            if latest:   # an iOS installation's latest registration issued this install ID
+                records['mobile']['install_id'] = latest
+                if self.device_type == 'mobile':
+                    self.install_id = latest
         return records
 
     def stream_factory(self):
@@ -6114,7 +6619,7 @@ class StreamKeyGeneratorWindow(AccentWindow):
             return
         self.device_initialization_attempted = True
         try:
-            self.devices = prepare_device_profiles(self.saved_device_records())
+            self.devices = prepare_device_profiles(self.saved_device_records(), region=self.region_combo.currentText())
         except (TypeError, ValueError) as exc:
             self.device_initialization_errors = {'setup': str(exc)}
             self.device_setup_status.setText('设备初始化失败：' + str(exc))
@@ -6959,11 +7464,38 @@ class StreamKeyGeneratorWindow(AccentWindow):
             and self.current_stream_id
             and self.anchor_ping_status not in (ANCHOR_STATUS_DEFAULT, ANCHOR_STATUS_FINISH)
         )
-        if should_run:
+        android = self._android_selected()
+        if should_run and not android:
+            # LIVE Studio pings every 5 s; TikTok iOS every 15 s (ping_room_interval).
+            interval = 15000 if self._ios_selected() else 5000
+            if self.anchor_heartbeat_timer.interval() != interval:
+                self.anchor_heartbeat_timer.setInterval(interval)
             if not self.anchor_heartbeat_timer.isActive():
                 self.anchor_heartbeat_timer.start()
         else:
             self.anchor_heartbeat_timer.stop()
+        # TikTok 48.3.3 sends its anchor status over the LIVE room socket every 30 s (HTTP
+        # /webcast/room/uplink/ while the socket is down); its HTTP ping is only sent at start and finish.
+        self.sync_anchor_socket(should_run and android)
+
+    def sync_anchor_socket(self, should_run):
+        identity = (self.device_id, self.install_id, self.current_room_id, self.current_stream_id)
+        if should_run and self.anchor_socket is not None and self._anchor_socket_identity == identity:
+            return
+        socket, self.anchor_socket, self._anchor_socket_identity = self.anchor_socket, None, None
+        if socket is not None:
+            socket.stop(timeout=0)
+        if not should_run:
+            return
+        from Libs.anchor_socket import AnchorSocket
+        from Libs.signing_backend import websocket_signatures
+        self._anchor_socket_identity = identity
+        self.anchor_socket = AnchorSocket(
+            self.current_room_id, self.current_stream_id, self.stream_factory(),
+            lambda items, record: websocket_signatures(items, device_profile=record),
+            status=lambda: ANCHOR_STATUS_PAUSE if self.is_paused else ANCHOR_STATUS_LIVING,
+            on_status=lambda text: print(text))
+        self.anchor_socket.start()
 
     def set_stream_state(self, *, is_live, is_paused=False):
         previous_live = self.is_live
@@ -7113,7 +7645,17 @@ class StreamKeyGeneratorWindow(AccentWindow):
                 # callback must not notify again. Uses Qt on every platform.
                 QApplication.beep()
 
+    def _ios_selected(self):
+        return self.device_type == 'mobile' and not self._android_selected()
+
+    def _android_selected(self):
+        return (self.device_type == 'mobile'
+                and self.devices.get('mobile', {}).get('mobile_platform', 'android') == 'android')
+
     def start_anchor_ping_loop(self, status=ANCHOR_STATUS_PREPARE, send_immediately=True):
+        if self._android_selected() and status == ANCHOR_STATUS_PREPARE:
+            # The Android app's first anchor ping already says living (status 2); there is no prepare state.
+            status = ANCHOR_STATUS_LIVING
         self.anchor_ping_status = status
         self.anchor_heartbeat_error_count = 0
         self.sync_anchor_heartbeat_timer()
@@ -8175,6 +8717,7 @@ class StreamKeyGeneratorWindow(AccentWindow):
 
         stream_ended = False
         self.anchor_heartbeat_timer.stop()
+        self.sync_anchor_socket(False)
         self.pause_live_button.setEnabled(False)
         self.resume_live_button.setEnabled(False)
         self.end_live_button.setEnabled(False)
@@ -8247,6 +8790,7 @@ class StreamKeyGeneratorWindow(AccentWindow):
                     pass
                 setattr(self, attr, None)
         self.stop_chat()
+        self.sync_anchor_socket(False)
         self.invalidate_account_refresh()
         if self.settings_dialog.isVisible():
             self.settings_dialog.reject()

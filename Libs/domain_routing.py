@@ -1,8 +1,10 @@
+import secrets
 import time
 import os
 import re
 from collections import OrderedDict
 from threading import Lock
+from urllib.parse import quote
 
 import requests
 try:
@@ -15,22 +17,59 @@ from .studio_release import fetch_live_studio_latest_version
 
 
 STUDIO_CHROME_VERSION = "142.0.7444.48"
-STUDIO_ELECTRON_VERSION = "39.5.1-rc.0"
 STUDIO_SEC_CH_UA = f'"Not_A Brand";v="99", "Chromium";v="{STUDIO_CHROME_VERSION.split(".", 1)[0]}"'
 
 
+def _studio_electron_version(version):
+    # Read from the installed releases: 1.40.2 has rc.0 and 1.42.4 has rc.16.
+    release = tuple(int(part) for part in re.findall(r"\d+", str(version))[:3])
+    return "39.5.1-rc.16" if release >= (1, 42, 4) else "39.5.1-rc.0"
+
+
 def build_live_studio_browser_version(version):
+    electron = _studio_electron_version(version)
     return (
         "5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
         f"(KHTML, like Gecko) TikTokLIVEStudio/{version} Chrome/{STUDIO_CHROME_VERSION} "
-        f"Electron/{STUDIO_ELECTRON_VERSION} TTElectron/{STUDIO_ELECTRON_VERSION} Safari/537.36"
+        f"Electron/{electron} TTElectron/{electron} Safari/537.36"
     )
 
 
 def _new_http_session():
     if curl_requests is not None:
-        return curl_requests.Session(impersonate="chrome")
+        # Chrome's TLS only: its page-navigation headers do not belong in app requests.
+        return curl_requests.Session(impersonate="chrome", default_headers=False)
     return requests.session()
+
+
+def axios_query(params):
+    """Encode a query as axios, LIVE Studio's HTTP client: "+" for a space, !'()*:$, as they are."""
+    pairs = params.items() if hasattr(params, "items") else params
+    return "&".join(
+        f"{quote(str(key), safe='')}=" + quote(str(value), safe="!'()*:$,").replace("%20", "+")
+        for key, value in pairs if value is not None)
+
+
+def ttnet_trace_id(device_id, aid):
+    """TTNet's x-tt-trace-id, the same on Windows and Android; empty without a device ID."""
+    device = int(device_id) if str(device_id or "").isdigit() else 0
+    if not device:
+        return ""
+    # Time (ms, low 32 bits), "10", device ID, one varying byte and app ID, then the first half again.
+    trace = (f"{int(time.time() * 1000) & 0xffffffff:08x}10{device:016x}"
+             f"{secrets.randbits(8):02x}{int(aid):04x}")
+    return f"00-{trace}-{trace[:16]}-01"
+
+
+def studio_ttnet_headers(device_id, store_region_source=""):
+    """What TikTok's network library (TTNet) adds to LIVE Studio's requests."""
+    headers = {"accept-encoding": "gzip, deflate", "x-ss-dp": "8311"}
+    if store_region_source:
+        headers["x-tt-store-region-src"] = store_region_source
+    trace = ttnet_trace_id(device_id, 8311)
+    if trace:
+        headers["x-tt-trace-id"] = trace
+    return headers
 
 
 _DEFAULT_TNC_DISCOVERY_ENDPOINTS = (
@@ -87,8 +126,12 @@ _NTP_SYNC_STATE = {
 }
 
 
+_CLOCK_START = time.perf_counter()
+
+
 def _perf_now_ms():
-    return time.perf_counter() * 1000.0
+    """JavaScript's performance.now(): milliseconds since the app started."""
+    return (time.perf_counter() - _CLOCK_START) * 1000.0 + 1000.0
 
 
 def get_tiktok_user_agent(session=None):
@@ -117,7 +160,6 @@ def build_common_headers(session=None):
                 'user-agent': get_tiktok_user_agent(session)}
     return {
         "accept": "application/json, text/plain, */*",
-        "accept-language": "en-US",
         "user-agent": get_tiktok_user_agent(session),
         "sec-ch-ua": STUDIO_SEC_CH_UA,
         "sec-ch-ua-mobile": "?0",
@@ -127,7 +169,7 @@ def build_common_headers(session=None):
 
 def attach_webcast_ntp_t0(headers):
     t0_ms = _perf_now_ms()
-    headers["webcast-ntp-t0"] = f"{t0_ms:.3f}"
+    headers["webcast-ntp-t0"] = f"{t0_ms:.1f}".removesuffix(".0")
     return t0_ms
 
 
@@ -209,6 +251,10 @@ def _extract_strategy_maps(response_json):
 
 
 def _tnc_discovery_params(session):
+    if getattr(session, '_tiktok_tnc_exact', False):
+        # The app's own query, then the attempt's source: 1 at startup, 3 for its polling timer; delay 0.
+        first = not getattr(session, '_tiktok_tnc_sent', False)
+        return {**session._tiktok_tnc_params, 'tnc_src': '1' if first else '3', 'delay': '0'}
     overrides = getattr(session, '_tiktok_tnc_params', None)
     params = dict(overrides if overrides is not None else TNC_DISCOVERY_PARAMS)
     if overrides is None:
@@ -224,33 +270,56 @@ def _tnc_discovery_params(session):
 
 def _fetch_strategy_maps(session, timeout):
     headers = build_common_headers(session)
-    for endpoint in _tnc_discovery_endpoints(session):
+    own_headers = getattr(session, '_tiktok_tnc_headers', None)
+    if own_headers is not None:
+        headers = own_headers()
+    elif getattr(session, '_tiktok_tnc_params', None) is not None:
+        # The mobile session sends only explicit cookies (see Stream.__init__).
+        cookie = "; ".join(f"{name}={value}" for name in ("store-country-code", "store-idc", "tt-target-idc")
+                           if (value := _session_cookie_value(session, name)))
+        if cookie:
+            headers["cookie"] = cookie
+    for endpoint in _tnc_discovery_endpoints(session):   # None when no endpoint answers
         try:
-            response = session.get(
-                endpoint,
-                params=_tnc_discovery_params(session),
-                headers=headers,
-                timeout=timeout,
-            )
+            if getattr(session, '_tiktok_tnc_exact', False):
+                from Libs.client_profiles import ios_query   # the C++ client writes the query raw
+                query = ios_query(_tnc_discovery_params(session))
+                session._tiktok_tnc_sent = True
+                response = session.get(endpoint + '?' + query, headers=headers, timeout=timeout)
+            else:
+                response = session.get(
+                    endpoint,
+                    params=_tnc_discovery_params(session),
+                    headers=headers,
+                    timeout=timeout,
+                )
             response.raise_for_status()
             strategy_maps = _extract_strategy_maps(response.json())
-            if strategy_maps:
+            mobile = getattr(session, '_tiktok_tnc_params', None) is not None
+            if strategy_maps or mobile:   # a mobile app takes TNC's answer, with or without dispatch rules
+                if mobile:
+                    # TTNet keeps TNC's etag and A/B-test list (x-ss-etag, x-tt-tnc-abtest) and sends
+                    # them on its websocket handshakes (x-tt-ext-info, x-tt-abtest).
+                    session._tiktok_tnc_state = {'etag': response.headers.get('x-ss-etag', '') or '',
+                                                 'abtest': response.headers.get('x-tt-tnc-abtest', '') or ''}
                 return strategy_maps
         except Exception:
             continue
 
-    return []
+    return None
 
 
 def _get_strategy_maps(session, timeout=12):
     if getattr(session, '_tiktok_tnc_params', None) is not None:
-        # Android dispatch must not reuse the global Windows cache.
+        # Mobile dispatch must not reuse the global Windows cache. An answer is kept for the cache's lifetime
+        # even without dispatch rules (as iOS's TNC answers), so host lookups don't ask TNC again each time.
         cache = getattr(session, '_tiktok_dispatch_cache', {})
-        if cache.get('strategy_maps') and time.time() - cache.get('fetched_at', 0) < _CACHE_TTL_SECONDS:
+        if 'strategy_maps' in cache and time.time() - cache.get('fetched_at', 0) < cache.get('ttl', _CACHE_TTL_SECONDS):
             return cache['strategy_maps']
         maps = _fetch_strategy_maps(session, timeout)
-        session._tiktok_dispatch_cache = {'fetched_at': time.time(), 'strategy_maps': maps}
-        return maps
+        session._tiktok_dispatch_cache = {'fetched_at': time.time(), 'strategy_maps': maps or [],
+                                          'ttl': _CACHE_TTL_SECONDS if maps is not None else _CACHE_RETRY_SECONDS}
+        return maps or []
     def cookie_value(name):
         return _session_cookie_value(session, name) or ""
 
@@ -261,7 +330,7 @@ def _get_strategy_maps(session, timeout=12):
         if time.monotonic() < expires_at:
             _DISPATCH_CACHE.move_to_end(key)
             return cached
-    fresh_maps = _fetch_strategy_maps(session, timeout)
+    fresh_maps = _fetch_strategy_maps(session, timeout) or []
     with _DISPATCH_CACHE_LOCK:
         expires_at, cached = _DISPATCH_CACHE.get(key, (0, []))
         now = time.monotonic()
@@ -274,6 +343,15 @@ def _get_strategy_maps(session, timeout=12):
         while len(_DISPATCH_CACHE) > 128:
             _DISPATCH_CACHE.popitem(last=False)
     return maps
+
+
+def tnc_state(session, timeout=12):
+    """The Android TNC reply's etag and A/B-test list, fetching TNC first if this session has none."""
+    if getattr(session, '_tiktok_tnc_state', None) is None:
+        maps = _fetch_strategy_maps(session, timeout)
+        if maps and getattr(session, '_tiktok_tnc_params', None) is not None:
+            session._tiktok_dispatch_cache = {'fetched_at': time.time(), 'strategy_maps': maps}
+    return dict(getattr(session, '_tiktok_tnc_state', None) or {'etag': '', 'abtest': ''})
 
 
 def _session_cookie_value(session, name):
@@ -357,6 +435,9 @@ def _authenticated_idc_segment(session):
 
 
 def _tnc_discovery_endpoints(session):
+    own = getattr(session, '_tiktok_tnc_endpoints', None)
+    if own:
+        return tuple(own)
     if (TNC_DISCOVERY_ENDPOINTS != _DEFAULT_TNC_DISCOVERY_ENDPOINTS
             or getattr(session, "_tiktok_tnc_params", None) is not None):
         return TNC_DISCOVERY_ENDPOINTS

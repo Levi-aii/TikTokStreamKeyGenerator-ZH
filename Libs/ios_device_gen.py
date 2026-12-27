@@ -44,7 +44,9 @@ def complete_ios_device_profile(record=None, *, platform=None):
     result.setdefault('device_id', '')
     result.setdefault('install_id', '')
     result.setdefault('app_version', '46.5.0')
-    result.setdefault('channel', 'TestFlight_online')
+    # The App Store build's channel (the analysed IPA, a TestFlight build, says TestFlight_online).
+    if result.get('channel') in (None, '', 'TestFlight_online'):
+        result['channel'] = 'App Store'
     ids = result.setdefault('identifiers', {})
     for key in ('cdid', 'vendor_id'):
         if not ids.get(key):
@@ -146,6 +148,61 @@ def prepare_ios_registration(record, *, host=REGISTRATION_HOSTS[0], encoding='tt
                    'x-ss-stub': hashlib.md5(body).hexdigest()}
         return {**draft, 'headers': headers, 'body': body}
     return {**draft, 'body': raw}
+
+
+def ios_dsign_request(record, values, *, scene='normal', from_error=None):
+    """The device guard's sign-up (TTInstallDeviceZTIManager, POST /service/2/dsign/): its query, headers and body.
+
+    Body: TTInstall's JSON (getRequestBodyParamsForGetDToken) gzipped and wrapped as tt_data=a, as device
+    registration is. device_properties are SHA-256 hashes: of the root snapshot name (statfs "/" after
+    "com.apple.os.update-"), hw.machine, NSFileSystemSize, physicalMemory and the screen's "W*H" pixels; values
+    holds the generated ones (passport_token.ios_device_values). The caller adds the device-guard headers.
+    """
+    local = complete_ios_device_profile(record)
+    fp, ids = local['fingerprint'], local['identifiers']
+    sha = lambda text: hashlib.sha256(str(text).encode()).hexdigest()
+    body = {'device_id': str(local.get('device_id') or ''), 'install_id': str(local.get('install_id') or ''),
+            'aid': 1233, 'app_version': local['app_version'], 'os': 'iOS', 'model': fp['model'],
+            'properties_version': 'ios-1.0',
+            'device_properties': {'disk_mount_id': sha(values['snapshot']), 'device_model': sha(fp['model']),
+                                  'disk_size': sha(values['disk_size']), 'memory_size': sha(values['memory_size']),
+                                  'resolution': sha(fp['resolution'])}}
+    if not local.get('disable_idfv', False) and ids.get('vendor_id'):
+        body['clientudid'] = ids['vendor_id']
+    raw = json.dumps(body, separators=(',', ':'), ensure_ascii=False).replace('/', '\\/').encode()
+    from .mobile_log_encrypt_codec import tt_encrypt
+    compressed = gzip.compress(raw, compresslevel=6, mtime=0)
+    compressed = compressed[:9] + b'\x00' + compressed[10:]
+    params = {'tt_data': 'a', 'from': scene}
+    if from_error is not None:
+        params['from_error'] = str(int(from_error))
+    return {'params': params, 'body': tt_encrypt(compressed), 'json': raw,
+            'headers': {'Content-Type': 'application/octet-stream;tt-data=a', 'Accept': 'application/json',
+                        'Connection': 'keep-alive', 'aid': '1233', 'x-tt-request-tag': 't=0;n=0'}}
+
+
+def ios_activation_query(record, *, activated):
+    """TTInstall's app_alert_check query (TTInstallUtil commonURLParameters, then is_activated): no common
+    parameters. Its dictionary's enumeration order is not established, so the keys keep the order it adds them in;
+    values escaped with URLPathAllowedCharacterSet. No IDFA (tracking not authorised)."""
+    from urllib.parse import quote
+    local = complete_ios_device_profile(record)
+    fp, ids = local['fingerprint'], local['identifiers']
+    fields = []
+    if local.get('install_id'):
+        fields.append(('iid', str(local['install_id'])))
+    fields += [('channel', local['channel']), ('app_name', 'musical_ly'), ('aid', '1233'),
+               ('version_code', local['app_version']), ('device_platform', local['mobile_platform']),
+               ('os_version', fp['os_version'])]
+    if ids.get('vendor_id') and not local.get('disable_idfv', False):
+        fields.append(('vid', ids['vendor_id']))
+    if local.get('device_id'):
+        fields.append(('device_id', str(local['device_id'])))
+    fields += [('device_token', str(local['registration'].get('device_token') or '')),
+               ('mcc_mnc', str(fp.get('mcc_mnc') or '')), ('ac', 'wifi'),
+               ('timezone', str(int(fp['tz_offset'] / 3600))), ('is_upgrade_user', '0')]
+    query = '&'.join(f'{key}={quote(value, safe="-._~!$&\'()*+,;=:@/")}' for key, value in fields)
+    return f'{query}&is_activated={1 if activated else 0}'
 
 
 def parse_ios_registration(response):

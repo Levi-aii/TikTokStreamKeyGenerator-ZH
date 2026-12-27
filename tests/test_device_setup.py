@@ -57,6 +57,30 @@ class DeviceSetupTests(unittest.TestCase):
         self.assertEqual(first['device_id'], '')
         self.assertEqual(first['install_id'], '')
 
+    def test_new_devices_take_the_chosen_region_and_keep_theirs(self):
+        from Libs.mobile_device_gen import complete_mobile_device_profile
+        fresh = complete_mobile_device_profile({}, region='fr')['fingerprint']
+        self.assertEqual(fresh['region'], 'FR')
+        self.assertIn('tz_offset', fresh)
+        kept = complete_mobile_device_profile({'fingerprint': fresh, 'identifiers': {}}, region='jp')['fingerprint']
+        self.assertEqual(kept['region'], 'FR')   # A saved device keeps its country.
+        auto = complete_mobile_device_profile({}, region='')['fingerprint']
+        self.assertTrue(len(auto['region']) == 2 and auto['region'].isupper())
+
+    def test_devices_from_earlier_presets_take_the_os_update(self):
+        from Libs.mobile_device_gen import complete_mobile_device_profile
+        earlier = generate_mobile_device()
+        earlier['fingerprint'].update(model='Pixel 7', brand='google', os_version='13', os_api='33')
+        earlier['fingerprint'].pop('build_id', None)
+        updated = complete_mobile_device_profile(earlier)['fingerprint']
+        self.assertEqual((updated['os_version'], updated['os_api'], updated['build_id']), ('17', '37', 'CP4A.261205.008.B2'))
+        self.assertEqual(updated['model'], 'Pixel 7')
+        # Imported or edited OS values are the user's: left alone.
+        imported = generate_mobile_device()
+        imported['fingerprint'].update(model='Pixel 8', brand='google', os_version='16', os_api='36', build_id='BP3A.251105.015')
+        kept = complete_mobile_device_profile(imported)['fingerprint']
+        self.assertEqual((kept['os_version'], kept['os_api'], kept['build_id']), ('16', '36', 'BP3A.251105.015'))
+
     def test_pixel_font_is_converted_without_changing_its_visual_size(self):
         original = QFont()
         original.setPixelSize(24)

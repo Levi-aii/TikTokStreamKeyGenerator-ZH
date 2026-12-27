@@ -262,10 +262,10 @@ class ModeTests(unittest.TestCase):
         self.assertNotIn('install_id', params)
         self.assertNotIn('live_studio', params)
         self.assertNotIn('live_mode', params)
-        self.assertEqual(params['version_code'], '470903')
-        self.assertEqual(params['manifest_version_code'], '2024709030')
-        self.assertEqual(params['update_version_code'], '2024709030')
-        self.assertEqual(params['webcast_sdk_version'], '4700')
+        self.assertEqual(params['version_code'], '480303')
+        self.assertEqual(params['manifest_version_code'], '2024803030')
+        self.assertEqual(params['update_version_code'], '2024803030')
+        self.assertEqual(params['webcast_sdk_version'], '4740')
 
     def test_android_app_and_build_versions_stay_distinct(self):
         record = mobile_record_defaults({'app_version': '47.2.5', 'version_code': '2024702050',
@@ -290,7 +290,13 @@ class ModeTests(unittest.TestCase):
             with self.subTest(platform=platform, version=version, override=override):
                 record = mobile_record_defaults({'mobile_platform': platform, 'app_version': version,
                                                  'request_params': {'webcast_sdk_version': override}})
-                params = ClientImplementation('mobile', record).mobile_params(device_id='333', install_id='444')
+                if platform == 'android':
+                    params = ClientImplementation('mobile', record).mobile_params(device_id='333', install_id='444')
+                else:   # iOS: its LIVE SDK's set, on /webcast/ requests
+                    from Libs.client_profiles import ios_common_params
+                    params = ios_common_params(record, device_id='333', install_id='444', webcast=True)
+                    self.assertNotIn('webcast_sdk_version', ClientImplementation('mobile', record).mobile_params(
+                        device_id='333', install_id='444'))
                 self.assertEqual(params.get('webcast_sdk_version'), expected)
 
     def test_other_mobile_endpoints_sign_corrected_common_query(self):
@@ -318,13 +324,13 @@ class ModeTests(unittest.TestCase):
                         data=b'{}' if method == 'POST' else None)
                     query = parse_qs(urlsplit(sign.call_args.kwargs['url']).query)
                     self.assertEqual(query['device_platform'], ['android'])
-                    self.assertEqual(query['version_code'], ['470903'])
-                    self.assertEqual(query['manifest_version_code'], ['2024709030'])
-                    self.assertEqual(query['update_version_code'], ['2024709030'])
+                    self.assertEqual(query['version_code'], ['480303'])
+                    self.assertEqual(query['manifest_version_code'], ['2024803030'])
+                    self.assertEqual(query['update_version_code'], ['2024803030'])
                     if path.startswith('passport/'):
                         self.assertNotIn('webcast_sdk_version', query)
                     else:
-                        self.assertEqual(query['webcast_sdk_version'], ['4700'])
+                        self.assertEqual(query['webcast_sdk_version'], ['4740'])
 
     def test_ios_selection_persists_and_blocks_unverified_dual_mode(self):
         w = self.window()
@@ -359,17 +365,24 @@ class ModeTests(unittest.TestCase):
                                 'manifest_version_code': 'old', 'os_api': '37', 'live_mode': '6',
                                 'webcast_sdk_version': '4700'}, data=b'title=test')
                     query = parse_qs(urlsplit(sign.call_args.kwargs['url']).query)
+                    # TikTok iOS 46.5.0's builder: version_code is the short version, build_number CFBundleVersion.
                     self.assertEqual(query['device_platform'], [platform])
-                    self.assertEqual(query['version_name'], ['46.5.0'])
-                    self.assertEqual(query['version_code'], ['460500'])
-                    self.assertEqual(query['channel'], ['TestFlight_online'])
+                    self.assertNotIn('version_name', query)
+                    self.assertEqual((query['version_code'], query['app_version'], query['build_number']),
+                                     (['46.5.0'], ['46.5.0'], ['465010']))
+                    self.assertEqual((query['channel'], query['os_api'], query['uoo']), (['App Store'], ['18'], ['1']))
                     self.assertEqual(query['iid'], ['444'])
                     if path.startswith('passport/'):
                         self.assertNotIn('webcast_sdk_version', query)
+                        self.assertNotIn('effect_sdk_version', query)
                     else:
-                        self.assertEqual(query['webcast_sdk_version'], ['4560'])
-                    for key in ('os_api', 'manifest_version_code', 'ttnet_version', 'live_mode'):
+                        self.assertEqual((query['webcast_sdk_version'], query['effect_sdk_version']), (['4560'], ['22.0.0']))
+                        self.assertIn('current_network_quality_info', query)
+                    for key in ('manifest_version_code', 'ttnet_version', 'live_mode', 'priority_region', 'vid'):
                         self.assertNotIn(key, query)
+                    # The common parameters come first, the request's own after them.
+                    keys = [part.split('=')[0] for part in urlsplit(sign.call_args.kwargs['url']).query.split('&')]
+                    self.assertEqual(keys[:3], ['channel', 'app_name', 'aid'])
                     self.assertEqual(sign.call_args.kwargs['body'], b'title=test')
                     self.assertEqual(transport.call_args.kwargs['data'], b'title=test')
                     self.assertIn('iPad' if platform == 'ipad' else 'iPhone',
@@ -393,7 +406,7 @@ class ModeTests(unittest.TestCase):
         self.assertEqual(sign.call_args.kwargs['implementation'], 'ios')
         self.assertEqual(sign.call_args.args[1], '1233')
         android = ClientImplementation('mobile', switch_mobile_platform(record, 'android'))
-        self.assertEqual(android.mobile_params(device_id='333', install_id='444')['version_name'], '47.9.3')
+        self.assertEqual(android.mobile_params(device_id='333', install_id='444')['version_name'], '48.3.3')
 
     def test_ios_gaming_form_matches_traced_screen_share_fields(self):
         for platform in ('iphone', 'ipad'):
@@ -525,14 +538,53 @@ class ModeTests(unittest.TestCase):
              patch.dict(routing._DISPATCH_CACHE, {'strategy_maps': [{'pc': 'cached'}], 'fetched_at': 10**12}):
             params = routing._tnc_discovery_params(stream.s)
             self.assertEqual((params['aid'], params['device_platform'], params['iid']), ('1233', 'android', '444'))
-            self.assertEqual(params['version_code'], '470903')
-            self.assertEqual(params['ttnet_version'], '4.2.243.66-tiktok')
-            self.assertEqual(params['cronet_version'], '093e42e6_2026-09-28')
+            self.assertEqual(params['version_code'], '480303')
+            self.assertEqual(params['ttnet_version'], '4.2.243.68-tiktok')
+            self.assertEqual(params['cronet_version'], '61c46069_2026-11-11')
             self.assertNotIn('ttwebview_version', params)
             self.assertNotIn('sec-ch-ua-platform', routing.build_common_headers(stream.s))
             self.assertEqual(routing._get_strategy_maps(stream.s), [{'a': 'b'}])
             routing._get_strategy_maps(stream.s)
             fetch.assert_called_once()
+
+    def test_mobile_tnc_answer_without_dispatch_rules_is_kept(self):
+        """iOS's TNC answers without dispatch rules: the first answer is taken and kept, not asked three times
+        per host lookup."""
+        from Libs import domain_routing as routing
+        calls, sent_headers = [], []
+        def get(url, **kwargs):
+            calls.append(url)
+            sent_headers.append(kwargs.get('headers') or {})
+            response = Mock(status_code=200, headers={})
+            response.raise_for_status = lambda: None
+            response.json = lambda: {'data': {'chromium_open': 1}, 'message': 'success'}
+            return response
+        with gui.Stream(cookies_path=self.cookies, device_type='mobile', device_profile={
+                'device_id': '333', 'install_id': '444', 'mobile_platform': 'iphone'}) as stream, \
+             patch.object(stream.s, 'get', side_effect=get):
+            self.assertEqual(routing._get_strategy_maps(stream.s), [])
+            routing._get_strategy_maps(stream.s)
+            routing.resolve_host('api-va.tiktokv.com', stream.s)
+            stream.s._tiktok_dispatch_cache = {}   # expired: the polling timer's refresh
+            routing._get_strategy_maps(stream.s)
+        self.assertEqual(len(calls), 2)
+        # TikTok iOS's TNC request: its host, tt_app_info's keys in order (regions lowercased), its versions.
+        first = urlsplit(calls[0])
+        self.assertEqual((first.netloc, first.path), ('tnc-boot.tiktokv.com', '/get_domains/v4/'))
+        self.assertRegex(first.query, r'^aid=1233&device_id=333&device_platform=iphone&version_code=46\.5\.0&'
+                         r'channel=App%20Store&sys_region=[a-z]+&ac=wifi&device_type=[^&]+&app_name=musical_ly&'
+                         r'os_version=[0-9.]+&cronet_version=3a9f3ddf_2026-06-25&ttnet_version=4\.2\.243\.24-tiktok&'
+                         r'tnc_src=1&delay=0$')
+        self.assertTrue(calls[1].endswith('&tnc_src=3&delay=0'))
+        self.assertEqual(sent_headers[0].get('sdk-version'), '2')
+        self.assertNotIn('accept', {name.lower() for name in sent_headers[0]})
+        self.assertTrue(sent_headers[0]['user-agent'].startswith('TikTok 46.5.0 rv:465010 (iPhone; iOS '))
+        with gui.Stream(cookies_path=self.cookies, device_type='mobile', device_profile={
+                'device_id': '333', 'install_id': '444'}) as stream, \
+             patch.object(stream.s, 'get', side_effect=OSError('offline')) as failing:
+            self.assertEqual(routing._get_strategy_maps(stream.s), [])
+            routing._get_strategy_maps(stream.s)   # a failure is retried only after the short retry period
+        self.assertEqual(failing.call_count, len(routing._tnc_discovery_endpoints(stream.s)))
 
     def test_desktop_runtime_metadata(self):
         from Libs import device_gen, domain_routing
@@ -545,22 +597,80 @@ class ModeTests(unittest.TestCase):
             self.assertEqual(headers['user-agent'], os.getenv('TIKTOK_USER_AGENT', f'Mozilla/{browser}'))
             self.assertEqual(headers['sec-ch-ua'], '"Not_A Brand";v="99", "Chromium";v="142"')
 
-    def test_pc_registration_saves_the_actual_fingerprint(self):
+    def test_pc_registration_matches_live_studio(self):
+        from urllib.parse import urlsplit
         from Libs import device_gen
-        fingerprint = device_gen.generate_desktop_fingerprint()
+        zone = {'timezone': '1', 'timezone_name': 'Europe/Berlin', 'tz_offset': 3600, 'region': 'DE'}
+        with patch.object(device_gen, '_system_zone', return_value=zone), \
+             patch.object(device_gen, '_icu_zone_name', return_value='Central European Standard Time'):
+            fingerprint = device_gen.generate_desktop_fingerprint()
+        self.assertEqual(fingerprint['tz_name'], 'Central European Standard Time')
+        self.assertIn(fingerprint['os_version'], ('10.0.19045', '10.0.22621', '10.0.22631'))
+        self.assertIn((fingerprint['manufacturer'], fingerprint['device_model']), device_gen.DESKTOP_SYSTEMS)
         session = unittest.mock.Mock(headers={})
-        session.post.return_value.json.return_value = {'device_id': '111', 'install_id': '222'}
-        with patch.object(device_gen, 'generate_private_pc_identifiers', return_value=('uuid', 'serial')), \
-             patch.object(device_gen, 'generate_desktop_fingerprint', return_value=fingerprint), \
-             patch.object(device_gen, 'fetch_live_studio_latest_version', return_value='1.27.0'), \
-             patch.object(device_gen, 'get_device_register_endpoint', return_value='https://test/'), \
+        session.post.return_value.json.return_value = {'device_id': 111, 'install_id_str': '222'}
+        sealed = []
+        with patch.object(device_gen, 'fetch_live_studio_latest_version', return_value='1.42.4'), \
+             patch.object(device_gen, 'build_endpoint', side_effect=lambda host, path, **_: f'https://{host}{path}'), \
+             patch.object(device_gen, 'update_ntp_from_response'), \
+             patch.object(device_gen, 'log_encrypt', side_effect=lambda text, **_: sealed.append(text) or b'sealed'):
+            record = device_gen.register_desktop_device_identifiers(
+                session, device_profile={'fingerprint': fingerprint}, return_profile=True)
+        self.assertEqual((record['device_id'], record['install_id']), ('111', '222'))
+        self.assertEqual(record['fingerprint'], fingerprint)
+        pc_uuid = record['identifiers']['pc_uuid']
+        self.assertEqual(pc_uuid[36:], fingerprint['manufacturer'] + fingerprint['device_model'] + 'GMT+0100' + fingerprint['mac'])
+        pc_serial = record['identifiers']['pc_serial']
+        self.assertRegex(pc_serial, r'^0025_38[0-9a-f]{2}_[0-9a-f]{4}_[0-9a-f]{4}\.$')
+        header = json.loads(sealed[0])['header']
+        self.assertEqual((header['device_platform'], header['device_model']), ('windows', fingerprint['device_model']))
+        self.assertEqual((header['pc_uuid'], header['time_zone']), (pc_uuid, 'GMT+0100'))
+        self.assertNotIn('fake', sealed[0])
+        sent_uuid = pc_uuid.replace(' ', '%20')
+
+        register, activate = session.post.call_args_list
+        url = urlsplit(register.args[0])
+        self.assertEqual(url.path, '/service/2/desktop/device_register/')
+        self.assertTrue(url.query.startswith(
+            f"aid=8311&channel=studio&os=Windows&os_version={fingerprint['os_version']}&device_type=windows"
+            f"&device_platform=windows&version_code=1.42.4&pc_uuid={sent_uuid}&pc_serial={pc_serial}"
+            "&aid=8311&app_name=tiktok_live_studio&device_id=0&install_id=0&"))
+        self.assertIn('&timezone_name=Europe%2FBerlin&', url.query)
+        self.assertIn('+(Windows+NT+10.0;+Win64;+x64)+'.replace(';', '%3B'), url.query)
+        url = urlsplit(activate.args[0])
+        self.assertEqual(url.path, '/service/2/app_alert_check/')
+        self.assertTrue(url.query.startswith(
+            'aid=8311&app_name=tiktok_live_studio&channel=studio&device_id=111&iid=222&os=Windows'
+            f'&device_platform=windows&version_code=1.42.4&pc_uuid={sent_uuid}&pc_serial={pc_serial}&aid=8311&'))
+        self.assertEqual(activate.kwargs['data'], b'{}')
+
+    def test_pc_registration_keeps_issued_ids_when_activation_fails(self):
+        from Libs import device_gen
+        issued = unittest.mock.Mock()
+        issued.json.return_value = {'device_id': '111', 'install_id': '222'}
+        session = unittest.mock.Mock(headers={})
+        session.post.side_effect = [issued, OSError('offline')]
+        saved = {'identifiers': {'pc_uuid': 'uuid', 'pc_serial': 'serial'},
+                 'fingerprint': device_gen.generate_desktop_fingerprint()}
+        with patch.object(device_gen, 'fetch_live_studio_latest_version', return_value='1.42.4'), \
+             patch.object(device_gen, 'build_endpoint', return_value='https://test/'), \
              patch.object(device_gen, 'update_ntp_from_response'):
-            record = device_gen.register_desktop_device_identifiers(session, return_profile=True)
-            self.assertEqual(record['fingerprint'], fingerprint)
-            self.assertEqual(record['identifiers'], {'pc_uuid': 'uuid', 'pc_serial': 'serial'})
-            query = dict(session.post.call_args.kwargs['params'])
-            self.assertEqual(query['screen_width'], fingerprint['screen_width'])
-            self.assertEqual(query['timezone_name'], fingerprint['timezone_name'])
+            record = device_gen.register_desktop_device_identifiers(session, device_profile=saved, return_profile=True)
+        self.assertEqual((record['device_id'], record['install_id']), ('111', '222'))
+        self.assertEqual(record['identifiers'], saved['identifiers'])
+
+    def test_desktop_signing_sends_the_app_version_and_a_running_count(self):
+        from Libs import signers
+        output = {'x-khronos': '1', 'x-ladon': 'l', 'x-argus': 'a'}
+        with patch.object(signers, '_should_use_api', return_value=True), \
+             patch.object(signers, 'fetch_live_studio_latest_version', return_value='1.42.4'), \
+             patch.object(signers, '_post_signatures', return_value=output) as send:
+            for query in ('aid=8311&version_code=1.43.1&x=1', 'aid=8311&version_code=300400', None):
+                signers.signature_headers(1700000000, params=query)
+        payloads = [call.args[0] for call in send.call_args_list]
+        self.assertEqual([p['app_version'] for p in payloads], ['1.43.1', '1.42.4', '1.42.4'])
+        first = payloads[0]['request_count']
+        self.assertEqual([p['request_count'] for p in payloads], [first, first + 1, first + 2])
 
     def test_proxy_uses_selected_signature_and_single_mobile_canvas(self):
         from Libs import ffmpeg_sei_proxy as proxy
@@ -685,11 +795,11 @@ class ModeTests(unittest.TestCase):
                     self.assertEqual(result['headers']['x-ss-stub'], hashlib.md5(body).hexdigest())
                     self.assertEqual(result['headers']['x-tt-request-tag'], 't=0;n=1')
                     self.assertEqual(parse_qs(urlsplit(result['url']).query)['device_platform'], ['android'])
-                    self.assertEqual(parse_qs(urlsplit(result['url']).query)['version_code'], ['470903'])
+                    self.assertEqual(parse_qs(urlsplit(result['url']).query)['version_code'], ['480303'])
                     decoded.append(json.loads(gzip.decompress(body if encoding == 'gzip' else tt_decrypt(body))))
                 self.assertEqual(decoded[0], decoded[1])
                 self.assertEqual(decoded[0]['header']['openudid'], record['identifiers']['android_id'])
-                self.assertEqual(decoded[0]['header']['version_code'], 470903)
+                self.assertEqual(decoded[0]['header']['version_code'], 480303)
 
     def test_captured_registration_transport_sends_gzip_but_hashes_json(self):
         import base64
