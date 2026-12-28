@@ -157,6 +157,28 @@ class MultiAccountTests(unittest.TestCase):
         self.assertIn('missing-bin.exe', msg)
         self.assertNotIn('FileNotFoundError', msg)
 
+    def test_mobile_registration_falls_back_across_hosts_on_empty_json(self):
+        import json
+        from unittest import mock
+        from Libs import mobile_device_gen
+
+        tried_hosts = []
+
+        def fake_register(candidate, *, session=None, timeout=25):
+            host = candidate['registration_options']['host']
+            tried_hosts.append(host)
+            if host == mobile_device_gen.REGISTRATION_HOSTS[0]:
+                raise json.JSONDecodeError('Expecting value', '', 0)
+            result = dict(candidate)
+            result['device_id'] = '7123456789012345678'
+            result['install_id'] = '7987654321098765432'
+            return result
+
+        with mock.patch.object(mobile_device_gen, 'register_mobile_device', side_effect=fake_register):
+            did, iid = mobile_device_gen.register_mobile_device_identifiers()
+        self.assertEqual((did, iid), ('7123456789012345678', '7987654321098765432'))
+        self.assertEqual(tried_hosts, [mobile_device_gen.REGISTRATION_HOSTS[0], mobile_device_gen.REGISTRATION_HOSTS[1]])
+
 
 if __name__ == '__main__':
     unittest.main()

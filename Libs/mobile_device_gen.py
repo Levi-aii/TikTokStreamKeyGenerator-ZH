@@ -346,10 +346,47 @@ def register_mobile_device_identifiers(session=None, timeout=25, *, device_profi
                                        return_profile=False):
     """PC-compatible calling convention: tuple by default, profile on request."""
     local = complete_mobile_device_profile(device_profile)
-    registered = register_mobile_device(local, session=session, timeout=timeout)
-    if return_profile:
-        return registered
-    return registered['device_id'], registered['install_id']
+    explicit_opts = local.get('registration_options') if isinstance(local.get('registration_options'), dict) else {}
+    if session is not None or explicit_opts.get('host'):
+        registered = register_mobile_device(local, session=session, timeout=timeout)
+        if return_profile:
+            return registered
+        return registered['device_id'], registered['install_id']
+
+    attempts = [(host, explicit_opts.get('encoding', 'ttencrypt')) for host in REGISTRATION_HOSTS]
+    if not explicit_opts.get('encoding'):
+        attempts.extend((host, 'json-gzip') for host in REGISTRATION_HOSTS[:2])
+
+    last_error = None
+    all_json_errors = True
+    for host, encoding in attempts:
+        candidate = copy.deepcopy(local)
+        candidate['registration_options'] = {**explicit_opts, 'host': host, 'encoding': encoding}
+        try:
+            registered = register_mobile_device(candidate, session=None, timeout=timeout)
+            registered.pop('registration_options', None)
+            if return_profile:
+                return registered
+            return registered['device_id'], registered['install_id']
+        except ValueError as exc:
+            # Validation errors before network (e.g. bad os_api/fingerprint) should fail fast.
+            if not isinstance(exc, (json.JSONDecodeError, MobileRegistrationNotIssued)) and 'Expecting value' not in str(exc):
+                raise
+            last_error = exc
+            if not isinstance(exc, json.JSONDecodeError) and 'Expecting value' not in str(exc):
+                all_json_errors = False
+        except Exception as exc:
+            last_error = exc
+            all_json_errors = False
+
+    if all_json_errors and last_error is not None:
+        raise ValueError(
+            'TikTok 移动端注册接口均返回空响应（已自动轮询 4 个官方注册域名），当前节点 IP 可能受限于 Android 注册；'
+            'PC（LIVE Studio）模式不受影响，可直接正常开播。'
+        ) from last_error
+    if last_error is not None:
+        raise last_error
+    raise ValueError('Android 设备注册失败，未返回有效的 Device ID / Install ID。')
 
 
 ACTIVATION_PATH = '/service/2/app_alert_check/'
