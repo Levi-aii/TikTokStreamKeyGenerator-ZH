@@ -179,6 +179,35 @@ class MultiAccountTests(unittest.TestCase):
         self.assertEqual((did, iid), ('7123456789012345678', '7987654321098765432'))
         self.assertEqual(tried_hosts, [mobile_device_gen.REGISTRATION_HOSTS[0], mobile_device_gen.REGISTRATION_HOSTS[1]])
 
+    def test_mobile_registration_follows_tiktok_regional_redirects(self):
+        from unittest import mock
+        from Libs import mobile_device_gen
+
+        redirect_resp = mock.Mock(
+            status_code=307,
+            headers={'Location': 'https://log16-normal-useast5.tiktokv.us/service/2/device_register/?aid=1233'},
+        )
+        ok_resp = mock.Mock(
+            status_code=200,
+            headers={},
+            json=mock.Mock(return_value={'device_id_str': '7111111111111111111', 'install_id_str': '7222222222222222222'}),
+        )
+        client = mock.Mock()
+        client.post.side_effect = [redirect_resp, ok_resp]
+        did, iid = mobile_device_gen.register_mobile_device_identifiers(session=client)
+        self.assertEqual((did, iid), ('7111111111111111111', '7222222222222222222'))
+        self.assertEqual(client.post.call_count, 2)
+        self.assertIn('log16-normal-useast5.tiktokv.us', client.post.call_args_list[1].args[0])
+
+        bad_redirect = mock.Mock(
+            status_code=302,
+            headers={'Location': 'https://evil.example.com/service/2/device_register/'},
+        )
+        bad_client = mock.Mock()
+        bad_client.post.return_value = bad_redirect
+        with self.assertRaises(ValueError):
+            mobile_device_gen.register_mobile_device_identifiers(session=bad_client)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -228,7 +228,7 @@ def parse_ios_registration(response):
 
 
 def register_ios_device_identifiers(session=None, timeout=25, *, device_profile=None, return_profile=False):
-    from .mobile_device_gen import _new_http_session
+    from .mobile_device_gen import _new_http_session, _post_following_tiktok_redirects
     local = complete_ios_device_profile(device_profile)
     options = local.get('registration_options', {})
     prepared = prepare_ios_registration(local, host=options.get('host', REGISTRATION_HOSTS[0]),
@@ -236,8 +236,13 @@ def register_ios_device_identifiers(session=None, timeout=25, *, device_profile=
     owned = session is None
     client = _new_http_session() if owned else session
     try:
-        response = client.post(prepared['url'], headers=prepared['headers'], data=prepared['body'],
-                               timeout=timeout, allow_redirects=False)
+        response = _post_following_tiktok_redirects(
+            client,
+            prepared['url'],
+            headers=prepared['headers'],
+            data=prepared['body'],
+            timeout=timeout,
+        )
         response.raise_for_status()
         result = parse_ios_registration(response.json())
         result['registration'] = {**local.get('registration', {}), **result['registration']}

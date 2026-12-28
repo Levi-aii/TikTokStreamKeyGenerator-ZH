@@ -291,6 +291,55 @@ def _new_http_session():
     return curl_requests.Session(impersonate='chrome', default_headers=False)
 
 
+_ALLOWED_REDIRECT_SUFFIXES = (
+    '.tiktokv.com',
+    '.tiktokv.us',
+    '.tiktokv.eu',
+    '.tiktok.com',
+    '.byteoversea.com',
+)
+
+
+def _is_allowed_tiktok_redirect_host(hostname: str) -> bool:
+    host = str(hostname or '').strip().lower().rstrip('.')
+    return bool(host) and any(host.endswith(suffix) for suffix in _ALLOWED_REDIRECT_SUFFIXES)
+
+
+def _post_following_tiktok_redirects(client, url, *, headers, data, timeout=25, max_redirects=4):
+    """POST with allow_redirects=False, manually following TikTok-owned HTTPS 3xx redirects.
+
+    TikTok's global log-va.tiktokv.com frequently returns HTTP 302/307 with an empty
+    body redirecting regional/US traffic to *.tiktokv.us or *.tiktokv.eu. Keeping
+    allow_redirects=False prevents leaking registration payloads to non-TikTok hosts
+    while following legitimate TikTok regional redirects.
+    """
+    from urllib.parse import urljoin, urlsplit
+
+    current_url = url
+    for _ in range(max_redirects + 1):
+        response = client.post(
+            current_url,
+            headers=headers,
+            data=data,
+            timeout=timeout,
+            allow_redirects=False,
+        )
+        status = getattr(response, 'status_code', None)
+        if status in (301, 302, 303, 307, 308):
+            resp_headers = getattr(response, 'headers', None) or {}
+            location = resp_headers.get('location') or resp_headers.get('Location') or ''
+            if not location:
+                return response
+            next_url = urljoin(current_url, str(location).strip())
+            parsed = urlsplit(next_url)
+            if parsed.scheme != 'https' or not _is_allowed_tiktok_redirect_host(parsed.hostname):
+                raise ValueError(f'TikTok 注册接口重定向到了非预期域名：{parsed.netloc or next_url}')
+            current_url = next_url
+            continue
+        return response
+    return response
+
+
 def register_mobile_device(record, *, session=None, prepare=None, timeout=25):
     """Encode locally, register directly with TikTok, and return the profile.
 
@@ -332,10 +381,25 @@ def register_mobile_device(record, *, session=None, prepare=None, timeout=25):
     close_session = session is None
     client = session if session is not None else _new_http_session()
     try:
-        response = client.post(prepared['url'], headers=headers, data=body,
-                               timeout=timeout, allow_redirects=False)
+        response = _post_following_tiktok_redirects(
+            client,
+            prepared['url'],
+            headers=headers,
+            data=body,
+            timeout=timeout,
+        )
         response.raise_for_status()
-        local.update(parse_mobile_registration(response.json()))
+        try:
+            payload = response.json()
+        except Exception as exc:
+            status = getattr(response, 'status_code', '?')
+            raw_text = str(getattr(response, 'text', '') or '').strip()[:120]
+            raise json.JSONDecodeError(
+                f'HTTP {status} from {host} ({raw_text or "empty body"})',
+                raw_text,
+                0,
+            ) from exc
+        local.update(parse_mobile_registration(payload))
         return local
     finally:
         if close_session:
@@ -353,12 +417,13 @@ def register_mobile_device_identifiers(session=None, timeout=25, *, device_profi
             return registered
         return registered['device_id'], registered['install_id']
 
-    attempts = [(host, explicit_opts.get('encoding', 'ttencrypt')) for host in REGISTRATION_HOSTS]
+    extra_hosts = ('log16-normal-useast5.tiktokv.us', 'log-boot.tiktokv.com')
+    all_hosts = list(REGISTRATION_HOSTS) + [h for h in extra_hosts if h not in REGISTRATION_HOSTS]
+    attempts = [(host, explicit_opts.get('encoding', 'ttencrypt')) for host in all_hosts]
     if not explicit_opts.get('encoding'):
-        attempts.extend((host, 'json-gzip') for host in REGISTRATION_HOSTS[:2])
+        attempts.extend((host, 'json-gzip') for host in all_hosts[:3])
 
     last_error = None
-    all_json_errors = True
     for host, encoding in attempts:
         candidate = copy.deepcopy(local)
         candidate['registration_options'] = {**explicit_opts, 'host': host, 'encoding': encoding}
@@ -373,19 +438,13 @@ def register_mobile_device_identifiers(session=None, timeout=25, *, device_profi
             if not isinstance(exc, (json.JSONDecodeError, MobileRegistrationNotIssued)) and 'Expecting value' not in str(exc):
                 raise
             last_error = exc
-            if not isinstance(exc, json.JSONDecodeError) and 'Expecting value' not in str(exc):
-                all_json_errors = False
         except Exception as exc:
             last_error = exc
-            all_json_errors = False
 
-    if all_json_errors and last_error is not None:
-        raise ValueError(
-            'TikTok 移动端注册接口均返回空响应（已自动轮询 4 个官方注册域名），当前节点 IP 可能受限于 Android 注册；'
-            'PC（LIVE Studio）模式不受影响，可直接正常开播。'
-        ) from last_error
     if last_error is not None:
-        raise last_error
+        raise ValueError(
+            f'Android 设备注册失败（已轮询 {len(all_hosts)} 个官方注册域名，最后响应：{last_error}）'
+        ) from last_error
     raise ValueError('Android 设备注册失败，未返回有效的 Device ID / Install ID。')
 
 
